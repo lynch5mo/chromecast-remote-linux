@@ -742,6 +742,9 @@ class Daemon:
                 return
         m = self.mapping(code)
         action = m.get("action", "passthrough")
+        # 参数为空的「快捷键/命令/启动程序」没有可执行内容，退回透传，避免把键吞掉
+        if action in ("key", "command", "app") and not str(m.get("value") or "").strip():
+            action = "passthrough"
         toggle = self.cfg.get("voice_mode", "toggle") == "toggle"
 
         if action == "trigger":
