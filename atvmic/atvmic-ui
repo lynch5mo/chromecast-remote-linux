@@ -765,12 +765,26 @@ class KeyRow(Gtk.EventBox):
         self.entry.connect("activate", lambda *_: self.flush())
         self.entry.connect("focus-in-event", lambda *_: self.ui.select(self.rid) or False)
         self.entry.connect("focus-out-event", lambda *_: self.flush() or False)
-        self.param.add_named(self.entry, "entry")
+        self.param.add_named(self.entry, "entry")   # command 动作用普通输入框
         self.app_combo = add_class(Gtk.ComboBoxText(), "atv-combo")
         self.app_combo.set_size_request(self.PARAM_W, -1)
         self.app_combo.connect("changed", self.on_app_changed)
         self.app_combo.connect("notify::popup-shown", lambda *_: self.ui.select(self.rid))
         self.param.add_named(self.app_combo, "app")
+        self.key_entry = add_class(Gtk.Entry(), "atv-entry")
+        self.key_entry.set_width_chars(8)
+        self.key_entry.set_max_width_chars(22)
+        self.key_entry.set_halign(Gtk.Align.START)
+        self.key_entry.connect("changed", self.on_value_changed)
+        self.key_entry.connect("focus-in-event", lambda *_: self.ui.select(self.rid) or False)
+        self.key_entry.connect("focus-out-event", lambda *_: self.flush() or False)
+        self.key_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.rec_btn = button("录制", "small")
+        self.rec_btn.set_tooltip_text("点一下，然后在键盘上按要发送的键")
+        self.rec_btn.connect("clicked", self.on_record)
+        self.key_box.pack_start(self.key_entry, True, True, 0)
+        self.key_box.pack_start(self.rec_btn, False, False, 0)
+        self.param.add_named(self.key_box, "key")
         self.note = label("", "atv-row-note", ellipsize=True)
         self.note.set_margin_start(2)
         self.param.add_named(self.note, "none")
@@ -810,11 +824,12 @@ class KeyRow(Gtk.EventBox):
                 self.combo.set_active_id(action)
                 ui.syncing -= 1
             self.show_param(action)
-            if self.timer is None and not self.entry.has_focus():
+            if self.timer is None:
                 value = entry.get("value", "") or ""
-                if self.entry.get_text() != value:
+                target = self.key_entry if action == "key" else self.entry
+                if not target.has_focus() and target.get_text() != value:
                     ui.syncing += 1
-                    self.entry.set_text(value)
+                    target.set_text(value)
                     ui.syncing -= 1
             self.dot.set_rgb(MARK.get(action))
         bctx = self.box.get_style_context()
@@ -822,6 +837,23 @@ class KeyRow(Gtk.EventBox):
             bctx.add_class("selected")
         else:
             bctx.remove_class("selected")
+
+    def on_record(self, *_):
+        if self.code is None:
+            return
+        self.rec_btn.set_label("按键…")
+        self.rec_btn.set_sensitive(False)
+        self.ui.key_learning = True
+        call_async("/api/learn_key", {}, lambda _r: None)
+
+    def apply_recorded(self, combo):
+        self.rec_btn.set_label("录制")
+        self.rec_btn.set_sensitive(True)
+        if not combo or self.code is None:
+            return
+        self.key_entry.set_text(combo)
+        self.ui.post_mapping(self.code, "key", combo)
+        self.ui.show_flash("已设为发送 %s" % combo, "ok")
 
     def on_app_changed(self, combo):
         if self.ui.syncing or self.code is None:
@@ -848,8 +880,11 @@ class KeyRow(Gtk.EventBox):
                 self.ui.syncing -= 1
 
     def show_param(self, action):
-        if action in ("key", "command"):
-            self.entry.set_placeholder_text("如 ctrl+v" if action == "key" else "shell 命令")
+        if action == "key":
+            self.entry.set_placeholder_text("如 Return、BackSpace、ctrl+v")
+            self.param.set_visible_child_name("key")
+        elif action == "command":
+            self.entry.set_placeholder_text("shell 命令")
             self.param.set_visible_child_name("entry")
         elif action == "app":
             entry = self.ui.mappings().get(str(self.code)) or {}
@@ -868,7 +903,9 @@ class KeyRow(Gtk.EventBox):
         self.ui.select(self.rid)
         value = self.entry.get_text() if action in ("key", "command") else ""
         self.ui.post_mapping(self.code, action, value)
-        if action in ("key", "command") and not value:
+        if action == "key" and not value:
+            self.key_entry.grab_focus()
+        elif action == "command" and not value:
             self.entry.grab_focus()
 
     def on_value_changed(self, _entry):
@@ -877,6 +914,11 @@ class KeyRow(Gtk.EventBox):
         if self.timer:
             GLib.source_remove(self.timer)
         self.timer = GLib.timeout_add(700, self.flush)
+
+    def current_text(self):
+        action = self.combo.get_active_id() or "passthrough"
+        widget = self.key_entry if action == "key" else self.entry
+        return widget.get_text()
 
     def flush(self):
         if self.timer:
@@ -887,7 +929,7 @@ class KeyRow(Gtk.EventBox):
         if self.code is not None:
             action = self.combo.get_active_id() or "passthrough"
             if action in ("key", "command"):
-                self.ui.post_mapping(self.code, action, self.entry.get_text())
+                self.ui.post_mapping(self.code, action, self.current_text())
         return False
 
 
@@ -904,6 +946,7 @@ class AtvUI:
         self.rows = {}
         self.row_ids = []
         self.learning = None
+        self.key_learning = False
         self.apps = []
         self.apps_loaded = False
         self.flash = None
@@ -1477,6 +1520,23 @@ class AtvUI:
                 self.tap.set_value(float(self.config.get("tap_ms", 90) or 90))
         finally:
             self.syncing -= 1
+
+        # 录制按键的结果
+        kl = status.get("key_learn") or {}
+        if self.key_learning and kl.get("result"):
+            self.key_learning = False
+            combo = kl["result"]
+            for row in self.rows.values():
+                if row.rec_btn.get_label() == "按键…":
+                    row.apply_recorded(combo)
+                    break
+        elif self.key_learning and not kl.get("on") and kl.get("until") and kl["until"] < time.time():
+            self.key_learning = False
+            for row in self.rows.values():
+                if row.rec_btn.get_label() == "按键…":
+                    row.rec_btn.set_label("录制")
+                    row.rec_btn.set_sensitive(True)
+                    break
 
         # 学习结果
         learn = status.get("learn") or {}

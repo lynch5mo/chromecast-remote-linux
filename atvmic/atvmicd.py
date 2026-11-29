@@ -298,6 +298,7 @@ class Daemon:
         self.ui = None          # 透传用的 uinput
         self.injector = None
         self.half_open_since = time.time()
+        self.key_learn = {"on": False, "until": 0.0, "result": None}
         self.last_recover = 0.0
         self.awaiting_start = 0.0   # 刚发过 MIC_OPEN，接下来的 AUDIO_START 是回应而不是新按键
         self.pcm_q = queue.Queue(maxsize=64)
@@ -466,6 +467,28 @@ class Daemon:
         self.write_tx(bytes([0x0A, 0x01, 0x00, 0x00, 0x03, 0x03]), "request")
         log("已订阅 %s" % self.cfg["address"])
 
+    def handle_ctl(self, data):
+        """处理 ATVV 控制消息。独立成方法，便于离线回归测试。"""
+        if not data:
+            return
+        toggle = self.cfg.get("voice_mode", "toggle") == "toggle"
+        if data[0] == 0x04:
+            if time.time() - self.awaiting_start < 1.2:
+                # 这是我们自己发 MIC_OPEN 引起的回应，不是用户又按了一次
+                return
+            if self.active:
+                if toggle:
+                    self.stop_session("toggle")
+            else:
+                # 遥控器自己发起时也补一条 MIC_OPEN，保证推流不中断
+                self.start_session(source="语音键")
+        elif data[0] == 0x00 and self.active:
+            if toggle:
+                # 点按模式下，松手不代表结束：补发一次开麦让遥控器继续推流
+                self.send_mic_open()
+            else:
+                self.stop_session("device-stop")
+
     def read_loop(self, fds):
         while True:
             try:
@@ -485,29 +508,12 @@ class Daemon:
                     self.drop_link("eof")
                     return
                 if fds[fd] == "ctl":
-                    if not data:
-                        continue
-                    toggle = self.cfg.get("voice_mode", "toggle") == "toggle"
-                    if data[0] == 0x04 and time.time() - self.awaiting_start < 1.2:
-                        # 这是我们自己发 MIC_OPEN 引起的回应，不是用户又按了一次
-                        continue
-                    if data[0] == 0x04:
-                        if self.active:
-                            if toggle:
-                                self.stop_session("toggle")
-                        else:
-                            self.start_session(device_initiated=True)
-                    elif data[0] == 0x00 and self.active:
-                        if toggle:
-                            # 点按模式下，松手不代表结束：补发一次开麦让遥控器继续推流
-                            self.send_mic_open()
-                        else:
-                            self.stop_session("device-stop")
+                    self.handle_ctl(data)
                 elif self.active:
                     self.on_audio(data)
 
     # ---------------- 音频会话 ----------------
-    def start_session(self, device_initiated=False):
+    def start_session(self, source="映射键"):
         if self.active:
             return
         if not self.link.get("subscribed"):
@@ -519,13 +525,12 @@ class Daemon:
         with self.lock:
             self.session.update(active=True, frames=0, peak=0, fps=0.0, started=self.hold_start)
         self.start_player()
-        if not device_initiated:
-            self.send_mic_open()
+        self.send_mic_open()
         if self.cfg.get("voice_mode", "toggle") == "toggle":
             self.inject_tap()
         else:
             self.inject(True)
-        log("开麦（%s）" % ("语音键" if device_initiated else "映射键"))
+        log("开麦（%s）" % source)
 
     def stop_session(self, why):
         if not self.active:
@@ -597,6 +602,80 @@ class Daemon:
         except Exception as exc:
             log("pw-cat 启动失败: %s" % exc)
             self.player = None
+
+    def capture_loop(self):
+        """学习要发送的按键：读取所有键盘设备，捕获下一个组合键。"""
+        MODS = {29, 97, 42, 54, 56, 100, 125, 126}
+        while True:
+            time.sleep(0.3)
+            if not self.key_learn.get("on"):
+                continue
+            if time.time() > self.key_learn.get("until", 0):
+                with self.lock:
+                    self.key_learn.update(on=False, result=None)
+                continue
+            devices = []
+            for path in evdev.list_devices():
+                try:
+                    dev = evdev.InputDevice(path)
+                except Exception:
+                    continue
+                name = (dev.name or "").lower()
+                caps_map = dev.capabilities()
+                caps = caps_map.get(evdev.ecodes.EV_KEY, [])
+                # 排除鼠标、触摸板、手柄等指针设备，只要键盘
+                is_pointer = bool(caps_map.get(evdev.ecodes.EV_REL) or caps_map.get(evdev.ecodes.EV_ABS))
+                if (not caps or is_pointer or "atvmic" in name or "chromecast" in name
+                        or "mouse" in name):
+                    dev.close()
+                    continue
+                devices.append(dev)
+            if not devices:
+                time.sleep(0.5)
+                continue
+            held = set()
+            finished = False
+            try:
+                while not finished and self.key_learn.get("on"):
+                    r, _, _ = select.select(devices, [], [], 0.5)
+                    for dev in r:
+                        try:
+                            for ev in dev.read():
+                                if ev.type != evdev.ecodes.EV_KEY:
+                                    continue
+                                if ev.value == 1:
+                                    if ev.code >= 0x100:
+                                        # BTN_* 系列（鼠标键、手柄键）不是键盘按键
+                                        continue
+                                    if ev.code in MODS:
+                                        held.add(ev.code)
+                                        continue
+                                    names = [self.name_of(c) for c in sorted(held)]
+                                    names.append(self.name_of(ev.code))
+                                    combo = "+".join(names)
+                                    with self.lock:
+                                        self.key_learn.update(on=False, result=combo)
+                                    log("学习到要发送的按键: %s" % combo)
+                                    finished = True
+                                    break
+                                elif ev.value == 0:
+                                    held.discard(ev.code)
+                        except Exception:
+                            continue
+                        if finished:
+                            break
+            finally:
+                for dev in devices:
+                    try:
+                        dev.close()
+                    except Exception:
+                        pass
+
+    def name_of(self, code):
+        for name, value in KEY_NAMES.items():
+            if value == code and "+" not in name:
+                return name
+        return "key%d" % code
 
     def ensure_injector(self):
         """建立用于注入按键的 uinput 设备（不依赖 ydotool）。"""
@@ -810,6 +889,7 @@ class Daemon:
     def run(self):
         self.ensure_pipewire()
         threading.Thread(target=self.writer_loop, daemon=True).start()
+        threading.Thread(target=self.capture_loop, daemon=True).start()
         threading.Thread(target=self.hid_loop, daemon=True).start()
         threading.Thread(target=self.http_loop, daemon=True).start()
         GLib.timeout_add(2000, self.maintenance)
@@ -824,6 +904,7 @@ class Daemon:
                 "session": dict(self.session, dropped=self.dropped),
                 "hid": dict(self.hid),
                 "learn": dict(self.learn),
+                "key_learn": dict(self.key_learn),
                 "config": self.cfg,
                 "labels": {str(k): v for k, v in KEY_LABELS.items()},
             }
@@ -915,6 +996,10 @@ class Daemon:
                     maps.pop(code, None)
                     daemon.cfg["mappings"] = maps
                     save_config(daemon.cfg)
+                    self._send(200, {"ok": True})
+                elif self.path == "/api/learn_key":
+                    with daemon.lock:
+                        daemon.key_learn.update(on=True, result=None, until=time.time() + 20)
                     self._send(200, {"ok": True})
                 elif self.path == "/api/learn":
                     with daemon.lock:
