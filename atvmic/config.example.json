@@ -1,0 +1,23 @@
+{
+  "address": "",
+  "trigger_keys": [],
+  "inject_key": 97,
+  "gain_db": 0.0,
+  "sink": "atvmic-sink",
+  "source": "atvmic",
+  "http_port": 8760,
+  "max_hold_s": 60,
+  "mic_open": [
+    12,
+    0,
+    1
+  ],
+  "mic_close": [
+    13,
+    0,
+    1
+  ],
+  "bind": "127.0.0.1",
+  "voice_mode": "toggle",
+  "tap_ms": 90
+}
