@@ -1,11 +1,12 @@
 # 打包
 
-两个发行包，产物输出到仓库根的 `dist/`（不入 Git，见 `.gitignore`）。
+三个发行包，产物输出到仓库根的 `dist/`（不入 Git，见 `.gitignore`）。
 
 | 发行版 | 包格式 | 构建脚本 | 安装依赖来源 |
 |---|---|---|---|
 | Ubuntu / Debian | `.deb` | `packaging/deb/build.sh` | apt |
 | Arch Linux / Omarchy | `.pkg.tar.zst` | `packaging/arch/build.sh` | pacman |
+| Fedora / RHEL / openSUSE | `.rpm` | `packaging/rpm/build.sh` | dnf / zypper |
 
 ## Ubuntu
 
@@ -31,7 +32,19 @@ systemctl --user enable --now atvmic
 
 构建脚本不依赖 `makepkg`，只要机器上有 `tar` 与 `zstd`，在 Ubuntu 上也能交叉构建出 Arch 包。包内不放 `.MTREE`，pacman 安装不受影响。
 
-## 两个包的内容一致
+## Fedora / RHEL
+
+```bash
+bash packaging/rpm/build.sh 1.0.0
+sudo dnf install ./dist/atvmic-1.0.0-1.noarch.rpm
+systemctl --user enable --now atvmic
+```
+
+依赖：`python3`、`python3-gobject`、`python3-cairo`、`python3-evdev`、`pipewire-utils`、`pulseaudio-utils`、`bluez`、`systemd-udev`。
+
+需要 `rpmbuild`（Ubuntu 上 `apt install rpm` 即可，能交叉构建 noarch 包）。spec 里显式定义了 `_userunitdir` 与 `_udevrulesdir`，因为部分发行版的 rpm 宏集不含 systemd 宏。
+
+## 三个包的内容一致
 
 ```
 /usr/bin/atvmicd                              守护进程

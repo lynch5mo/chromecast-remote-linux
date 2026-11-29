@@ -66,10 +66,13 @@ sudo apt install ./atvmic_1.0.0_all.deb
 # Arch Linux / Omarchy
 sudo pacman -U atvmic-1.0.0-1-any.pkg.tar.zst
 
+# Fedora / RHEL
+sudo dnf install ./atvmic-1.0.0-1.noarch.rpm
+
 systemctl --user enable --now atvmic
 ```
 
-安装包从 [Releases](https://github.com/lynch5mo/chromecast-remote-linux/releases) 下载。也可以自己构建：`packaging/deb/build.sh` 或 `packaging/arch/build.sh`。
+安装包从 [Releases](https://github.com/lynch5mo/chromecast-remote-linux/releases) 下载。也可以自己构建：`packaging/deb/build.sh`、`packaging/arch/build.sh`、`packaging/rpm/build.sh`。
 
 ### 从源码
 
