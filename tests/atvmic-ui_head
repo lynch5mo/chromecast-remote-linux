@@ -1,0 +1,1615 @@
+#!/usr/bin/env python3
+"""遥控器语音输入 —— 原生 GTK3 配置界面。
+
+左栏是按实物比例绘制的遥控器，点键位即可选中；中栏是全部按键的动作映射；
+右栏是语音触发键、实时电平和连接状态。所有改动通过本机 atvmicd 的 HTTP
+接口即时生效，界面本身不保存任何状态。
+"""
+import json
+import math
+import os
+import subprocess
+import threading
+import time
+import urllib.request
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Pango", "1.0")
+from gi.repository import Gdk, GdkPixbuf, GLib, Gtk, Pango  # noqa: E402
+
+gi.require_foreign("cairo")
+
+API = "http://127.0.0.1:8760"
+
+ACTIONS = [
+    ("passthrough", "透传"),
+    ("trigger", "语音触发"),
+    ("key", "发送快捷键"),
+    ("command", "执行命令"),
+    ("app", "启动程序"),
+    ("disabled", "禁用"),
+]
+ACTION_TEXT = dict(ACTIONS)
+ACTION_HINT = {
+    "passthrough": "保持遥控器原来的行为。",
+    "trigger": "按下开始/再按结束（点按模式），或按住说话（按住模式）。",
+    "key": "按下时发送参数里的组合键，例如 ctrl+v、Return。",
+    "command": "按下时执行参数里的 shell 命令。",
+    "disabled": "吞掉这个键，不产生任何效果。",
+}
+# 不需要参数的动作，在参数列给一句淡色说明
+ACTION_NOTE = {"trigger": "点按开始 / 再按结束", "disabled": "已屏蔽",
+               "passthrough": "保持原样"}
+MODIFIERS = [
+    (97, "右 Ctrl"), (29, "左 Ctrl"), (56, "左 Alt"), (100, "右 Alt"),
+    (42, "左 Shift"), (54, "右 Shift"), (125, "Super"),
+]
+STATE_TEXT = {
+    "ready": "正在运行", "waiting": "等待遥控器连接", "absent": "未找到遥控器",
+    "no-atvv": "没有语音服务", "subscribe-failed": "订阅失败",
+    "not-ready": "链路未就绪", "eof": "链路断开", "init": "初始化中",
+}
+
+
+# ---------------------------------------------------------------- 视觉
+def _rgb(hexstr):
+    h = hexstr.lstrip("#")
+    return tuple(int(h[i:i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+
+PAL = {
+    "panel": "#0e0f11", "surface": "#15171a", "surface2": "#1b1e22",
+    "line": "#2c2f34", "line_soft": "#23262b",
+    "text": "#edeff2", "secondary": "#8c919c", "tertiary": "#646973",
+    "green": "#4fd187", "amber": "#f59b30", "red": "#f05457",
+    "blue": "#4c9bff", "gold": "#f2b544", "violet": "#b18cff",
+}
+RGB = {k: _rgb(v) for k, v in PAL.items()}
+# 键位标记色：透传不画标记，保持安静
+MARK = {"trigger": RGB["green"], "key": RGB["gold"],
+        "command": RGB["violet"], "app": RGB["violet"], "disabled": RGB["red"]}
+SELECT = RGB["blue"]
+TONE_RGB = {"good": RGB["green"], "warn": RGB["amber"], "bad": RGB["red"],
+            "idle": RGB["tertiary"]}
+
+CSS = """
+window.atv, window.atv.background { background-color: @atv_panel; }
+.atv, .atv label { color: @atv_text; font-family: "Noto Sans CJK SC", "Cantarell", sans-serif; }
+
+headerbar.atv-header {
+  background-color: @atv_panel; background-image: none;
+  border: none; box-shadow: none;
+  padding: 14px 22px 8px 24px; min-height: 48px;
+}
+headerbar.atv-header button.titlebutton {
+  background: none; border: none; box-shadow: none;
+  color: @atv_secondary; border-radius: 999px; padding: 4px; min-width: 24px; min-height: 24px;
+}
+headerbar.atv-header button.titlebutton:hover { background-color: @atv_surface2; color: @atv_text; }
+
+.atv-app-title { font-size: 20px; font-weight: 700; }
+.atv-app-sub { font-size: 11.5px; color: @atv_secondary; }
+
+.atv-pill {
+  background-color: #08090b; border: 1px solid @atv_line_soft;
+  border-radius: 999px; padding: 7px 16px 7px 14px;
+}
+.atv-pill-text { font-size: 13.5px; font-weight: 700; }
+
+.atv-card {
+  background-color: @atv_surface; border: 1px solid @atv_line;
+  border-radius: 16px; padding: 18px 20px;
+}
+.atv-card-title { font-size: 15.5px; font-weight: 700; }
+.atv-card-sub { font-size: 12px; color: @atv_secondary; }
+.atv-caption { font-size: 11px; color: @atv_tertiary; }
+.atv-col { font-size: 11px; color: @atv_tertiary; }
+.atv-form-label { font-size: 13px; color: @atv_secondary; }
+.atv-unit { font-size: 12px; color: @atv_tertiary; }
+.atv-section { font-size: 11px; font-weight: 700; color: @atv_tertiary; }
+
+separator.atv-sep { background-color: @atv_line_soft; min-height: 1px; min-width: 1px; }
+
+.atv-row {
+  background-color: @atv_surface2; border: 1px solid transparent;
+  border-radius: 9px; padding: 0 6px 0 12px; min-height: 38px;
+}
+.atv-row:hover { background-color: #1f2227; }
+.atv-row.selected { background-color: #182231; border-color: alpha(@atv_blue, 0.75); }
+.atv-row-name { font-size: 13px; font-weight: 500; }
+.atv-row-code { font-family: monospace; font-size: 11px; color: @atv_tertiary; }
+.atv-row-code.unbound { color: @atv_amber; font-family: "Noto Sans CJK SC", sans-serif; }
+.atv-row-note { font-size: 12px; color: @atv_tertiary; }
+
+.atv-detail {
+  background-color: #111316; border: 1px solid @atv_line_soft;
+  border-radius: 12px; padding: 12px 14px;
+}
+.atv-detail-title { font-size: 13.5px; font-weight: 700; }
+.atv-detail-hint { font-size: 12px; color: @atv_secondary; }
+
+.atv-value { font-size: 13px; font-weight: 500; }
+.atv-meter-db { font-family: monospace; font-size: 12.5px; color: @atv_secondary; }
+
+.tone-good { color: @atv_green; }
+.tone-warn { color: @atv_amber; }
+.tone-bad  { color: @atv_red; }
+.tone-idle { color: @atv_secondary; }
+.tone-info { color: @atv_blue; }
+
+button.atv-btn {
+  background-image: none; background-color: #22262b;
+  border: 1px solid #383b40; border-radius: 9px;
+  box-shadow: none; text-shadow: none; -gtk-icon-shadow: none;
+  color: @atv_text; padding: 4px 14px; min-height: 26px;
+}
+button.atv-btn label { font-size: 12.5px; font-weight: 500; color: @atv_text; }
+button.atv-btn:hover { background-color: #2a2e34; border-color: #474b52; }
+button.atv-btn:active { background-color: #1a1d21; }
+button.atv-btn:disabled { background-color: #17191c; border-color: @atv_line_soft; }
+button.atv-btn:disabled label { color: @atv_tertiary; }
+button.atv-btn.good { background-color: #0f3424; border-color: alpha(@atv_green, 0.8); }
+button.atv-btn.good label { color: @atv_green; font-weight: 700; }
+button.atv-btn.good:hover { background-color: #134330; }
+button.atv-btn.good:disabled { background-color: #14231c; border-color: alpha(@atv_green, 0.3); }
+button.atv-btn.good:disabled label { color: alpha(@atv_green, 0.55); }
+button.atv-btn.ghost { background-color: transparent; border-color: transparent; padding: 4px 10px; }
+button.atv-btn.ghost label { color: @atv_secondary; }
+button.atv-btn.ghost:hover { background-color: #22262b; }
+button.atv-btn.ghost:hover label { color: @atv_text; }
+button.atv-btn.danger:hover label { color: @atv_red; }
+button.atv-btn.small { padding: 2px 10px; min-height: 22px; }
+button.atv-btn.small label { font-size: 12px; }
+
+combobox.atv-combo button.combo {
+  background-image: none; background-color: #0c0d10;
+  border: 1px solid #33363c; border-radius: 8px;
+  box-shadow: none; text-shadow: none; padding: 2px 8px 2px 10px; min-height: 26px;
+}
+combobox.atv-combo button.combo:hover { border-color: #4a4e55; background-color: #101215; }
+combobox.atv-combo cellview { color: @atv_text; font-size: 12.5px; }
+combobox.atv-combo arrow { color: @atv_secondary; min-width: 12px; min-height: 12px; }
+
+entry.atv-entry, spinbutton.atv-spin {
+  background-image: none; background-color: #0c0d10;
+  border: 1px solid #33363c; border-radius: 8px; box-shadow: none;
+  color: @atv_text; font-size: 12.5px; min-height: 26px;
+}
+entry.atv-entry { padding: 2px 10px; font-family: monospace; }
+entry.atv-entry:focus, spinbutton.atv-spin:focus { border-color: @atv_blue; }
+spinbutton.atv-spin entry { background: none; border: none; box-shadow: none; padding: 2px 8px; min-height: 26px; color: @atv_text; }
+spinbutton.atv-spin button {
+  background-image: none; background-color: transparent; border: none;
+  border-left: 1px solid #26292e; border-radius: 0; box-shadow: none;
+  color: @atv_secondary; min-height: 26px; min-width: 22px; padding: 0 4px;
+}
+spinbutton.atv-spin button:last-child { border-radius: 0 8px 8px 0; }
+spinbutton.atv-spin button:hover { background-color: #1a1d21; color: @atv_text; }
+
+scrolledwindow.atv-scroll, scrolledwindow.atv-scroll viewport { background: none; border: none; }
+
+/* 不可用状态（服务离线、学习中）要一眼看得出 */
+.atv label:disabled { color: @atv_tertiary; }
+combobox.atv-combo button.combo:disabled { background-color: #111316; border-color: @atv_line_soft; }
+combobox.atv-combo button.combo:disabled cellview, combobox.atv-combo button.combo:disabled arrow { color: @atv_tertiary; }
+entry.atv-entry:disabled, spinbutton.atv-spin:disabled { background-color: #111316; border-color: @atv_line_soft; color: @atv_tertiary; }
+spinbutton.atv-spin:disabled entry, spinbutton.atv-spin:disabled button { color: @atv_tertiary; }
+"""
+
+
+def css_text():
+    defs = "".join("@define-color atv_%s %s;\n" % (k, v) for k, v in PAL.items())
+    return (defs + CSS).encode()
+
+
+def install_css():
+    provider = Gtk.CssProvider()
+    provider.load_from_data(css_text())
+    Gtk.StyleContext.add_provider_for_screen(
+        Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+    # 只影响本进程：让下拉菜单等弹出层也跟随深色
+    settings = Gtk.Settings.get_default()
+    if settings is not None:
+        settings.set_property("gtk-application-prefer-dark-theme", True)
+
+
+def add_class(widget, *names):
+    ctx = widget.get_style_context()
+    for name in names:
+        ctx.add_class(name)
+    return widget
+
+
+def set_tone(widget, tone):
+    ctx = widget.get_style_context()
+    for t in ("good", "warn", "bad", "idle", "info"):
+        ctx.remove_class("tone-" + t)
+    if tone:
+        ctx.add_class("tone-" + tone)
+
+
+def label(text="", *classes, xalign=0.0, wrap=False, ellipsize=False):
+    lab = Gtk.Label(label=text)
+    lab.set_xalign(xalign)
+    if wrap:
+        lab.set_line_wrap(True)
+        lab.set_line_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    if ellipsize:
+        lab.set_ellipsize(Pango.EllipsizeMode.END)
+    return add_class(lab, *classes)
+
+
+def esc(text):
+    return GLib.markup_escape_text(str(text))
+
+
+def card(spacing=14):
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
+    return add_class(box, "atv-card")
+
+
+def separator():
+    return add_class(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), "atv-sep")
+
+
+def title_block(title, sub=None):
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+    box.pack_start(label(title, "atv-card-title"), False, False, 0)
+    if sub:
+        s = label(sub, "atv-card-sub", wrap=True)
+        s.set_max_width_chars(24)
+        box.pack_start(s, False, False, 0)
+    return box
+
+
+def button(text, *classes):
+    btn = Gtk.Button(label=text)
+    btn.set_relief(Gtk.ReliefStyle.NONE)
+    return add_class(btn, "atv-btn", *classes)
+
+
+# ---------------------------------------------------------------- 遥控器几何
+IMG_NAME = "chromecast-voice-remote.png"
+IMG_W0, IMG_H0 = 388, 1080
+
+# 示意图上的键位：id -> (中文名, 默认键码或 None)
+SPOTS = {
+    "up": ("方向上", 103), "down": ("方向下", 108),
+    "left": ("方向左", 105), "right": ("方向右", 106),
+    "ok": ("确认", 353), "back": ("返回", 158), "voice": ("语音键", None),
+    "home": ("主页", 172), "mute": ("静音", 113),
+    "yt": ("YouTube", None), "nf": ("Netflix", None),
+    "power": ("电源", 116), "source": ("信源", None),
+    "volup": ("音量+", 115), "voldown": ("音量−", 114),
+}
+ROW_ORDER = ["voice", "ok", "up", "down", "left", "right", "back", "home",
+             "mute", "yt", "nf", "power", "source", "volup", "voldown"]
+
+# 原始图片坐标（388x1080），按像素扫描标定
+DPAD = (193, 166, 144, 53)              # cx, cy, 外环半径, 确认键半径
+ROUND = {                               # cx, cy, r
+    "back": (115, 377, 50), "voice": (270, 377, 50),
+    "home": (115, 509, 50), "mute": (270, 510, 50),
+    "yt": (115, 641, 50), "nf": (269, 641, 50),
+    "power": (112, 773, 29), "source": (271, 773, 29),
+}
+DIR_ANGLE = {"right": 0.0, "down": math.pi / 2, "left": math.pi, "up": -math.pi / 2}
+SIDE_X = 358                            # 机身右缘（音量摇杆在侧面）
+SIDE = {"volup": (212, 294), "voldown": (299, 368)}
+
+
+def find_image():
+    here = os.path.dirname(os.path.abspath(__file__))
+    for cand in (os.path.join(here, IMG_NAME), os.path.join("/usr/local/lib/atvmic", IMG_NAME)):
+        if os.path.exists(cand):
+            return cand
+    return None
+
+
+# ---------------------------------------------------------------- 后端
+def call(path, payload=None, timeout=3.0):
+    data = None
+    headers = {}
+    if payload is not None:
+        data = json.dumps(payload).encode()
+        headers["Content-Type"] = "application/json"
+    req = urllib.request.Request(API + path, data=data, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode())
+
+
+def call_async(path, payload=None, done=None):
+    def deliver(result):
+        done(result)
+        return False                    # 只回调一次
+
+    def worker():
+        try:
+            result = call(path, payload)
+        except Exception as exc:                      # noqa: BLE001
+            result = {"error": str(exc)}
+        if done:
+            GLib.idle_add(deliver, result)
+    threading.Thread(target=worker, daemon=True).start()
+
+
+def ensure_service():
+    try:
+        out = subprocess.run(["systemctl", "--user", "is-active", "atvmic"],
+                             capture_output=True, text=True, timeout=4).stdout.strip()
+        if out != "active":
+            subprocess.run(["systemctl", "--user", "start", "atvmic"], timeout=8)
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------- 小部件
+def _ring(cr, x, y, r, rgb, width, alpha=1.0, dash=None):
+    cr.save()
+    cr.new_path()
+    cr.arc(x, y, r, 0, 2 * math.pi)
+    cr.set_source_rgba(rgb[0], rgb[1], rgb[2], alpha)
+    cr.set_line_width(width)
+    if dash:
+        cr.set_dash(dash)
+    cr.stroke()
+    cr.restore()
+
+
+class Swatch(Gtk.DrawingArea):
+    """状态点 / 图例样本。kind: dot | ring | dash | select"""
+
+    def __init__(self, kind="dot", size=8, rgb=None):
+        super().__init__()
+        self.kind, self.size, self.rgb = kind, size, rgb
+        self.set_size_request(size, size)
+        self.set_valign(Gtk.Align.CENTER)
+        self.set_halign(Gtk.Align.CENTER)
+        self.connect("draw", self.on_draw)
+
+    def set_rgb(self, rgb):
+        if rgb != self.rgb:
+            self.rgb = rgb
+            self.queue_draw()
+
+    def on_draw(self, _w, cr):
+        a = self.get_allocation()
+        x, y = a.width / 2, a.height / 2
+        rgb = self.rgb or RGB["tertiary"]
+        if self.kind == "dot":
+            cr.arc(x, y, self.size / 2, 0, 2 * math.pi)
+            cr.set_source_rgb(*rgb)
+            cr.fill()
+        elif self.kind == "ring":
+            _ring(cr, x, y, self.size / 2 - 1.5, rgb, 2.2)
+        elif self.kind == "dash":
+            _ring(cr, x, y, self.size / 2 - 1.5, RGB["tertiary"], 1.4, dash=[2.2, 2.0])
+        elif self.kind == "select":
+            _ring(cr, x, y, self.size / 2 - 2.5, SELECT, 4.5, alpha=0.25)
+            _ring(cr, x, y, self.size / 2 - 2.5, SELECT, 2.0)
+        return False
+
+
+class Logo(Gtk.DrawingArea):
+    """应用标识：深色圆角方块里的绿色麦克风。"""
+
+    def __init__(self, size=42):
+        super().__init__()
+        self.size = size
+        self.set_size_request(size, size)
+        self.set_valign(Gtk.Align.CENTER)
+        self.connect("draw", self.on_draw)
+
+    @staticmethod
+    def rounded(cr, x, y, w, h, r):
+        cr.new_sub_path()
+        cr.arc(x + w - r, y + r, r, -math.pi / 2, 0)
+        cr.arc(x + w - r, y + h - r, r, 0, math.pi / 2)
+        cr.arc(x + r, y + h - r, r, math.pi / 2, math.pi)
+        cr.arc(x + r, y + r, r, math.pi, 1.5 * math.pi)
+        cr.close_path()
+
+    def on_draw(self, _w, cr):
+        s = self.size
+        self.rounded(cr, 0.5, 0.5, s - 1, s - 1, 11)
+        cr.set_source_rgb(*RGB["surface2"])
+        cr.fill_preserve()
+        cr.set_source_rgb(*RGB["line"])
+        cr.set_line_width(1)
+        cr.stroke()
+        g = RGB["green"]
+        cx = s / 2
+        # 麦克风头
+        self.rounded(cr, cx - 4.5, s * 0.22, 9, s * 0.36, 4.5)
+        cr.set_source_rgb(*g)
+        cr.fill()
+        # U 形支架 + 立柱 + 底座
+        cr.set_line_width(2.2)
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        cr.arc(cx, s * 0.47, 8.5, 0, math.pi)
+        cr.move_to(cx, s * 0.47 + 8.5)
+        cr.line_to(cx, s * 0.79)
+        cr.move_to(cx - 5.5, s * 0.79)
+        cr.line_to(cx + 5.5, s * 0.79)
+        cr.stroke()
+        return False
+
+
+class LevelMeter(Gtk.DrawingArea):
+    """分段电平条，带峰值回落。"""
+
+    SEGMENTS = 18
+    FLOOR_DB = -54.0
+
+    def __init__(self):
+        super().__init__()
+        self.set_size_request(-1, 22)
+        self.set_hexpand(True)
+        self.level = 0.0                # 0..1
+        self.connect("draw", self.on_draw)
+
+    def push(self, peak, active):
+        target = 0.0
+        if active and peak > 0:
+            db = 20 * math.log10(max(peak, 1) / 32767.0)
+            target = min(1.0, max(0.0, (db - self.FLOOR_DB) / -self.FLOOR_DB))
+        new = target if target >= self.level else max(target, self.level - 0.08)
+        if abs(new - self.level) > 1e-3:
+            self.level = new
+            self.queue_draw()
+
+    def on_draw(self, _w, cr):
+        a = self.get_allocation()
+        n, gap = self.SEGMENTS, 4
+        seg = (a.width - gap * (n - 1)) / n
+        lit = int(round(self.level * n))
+        for i in range(n):
+            x = i * (seg + gap)
+            Logo.rounded(cr, x, 1, seg, a.height - 2, 3)
+            if i < lit:
+                frac = (i + 1) / n
+                rgb = RGB["green"] if frac <= 0.72 else (RGB["amber"] if frac <= 0.9 else RGB["red"])
+                cr.set_source_rgb(*rgb)
+            else:
+                cr.set_source_rgb(0.035, 0.038, 0.045)
+            cr.fill()
+        return False
+
+
+class RemoteView(Gtk.DrawingArea):
+    """以产品图为底、可点击的遥控器。尺寸随分配空间自适应。"""
+
+    def __init__(self, ui):
+        super().__init__()
+        self.ui = ui
+        self.hover = None
+        self._cache = None
+        self.set_size_request(220, 470)
+        self.set_hexpand(True)
+        self.set_vexpand(True)
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.POINTER_MOTION_MASK
+                        | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+        self.set_has_tooltip(True)
+        self.connect("draw", self.on_draw)
+        self.connect("button-press-event", self.on_click)
+        self.connect("motion-notify-event", self.on_motion)
+        self.connect("leave-notify-event", self.on_leave)
+        self.connect("query-tooltip", self.on_tooltip)
+        self.pixbuf = None
+        path = find_image()
+        if path:
+            try:
+                self.pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+            except Exception:
+                self.pixbuf = None
+
+    # --- 坐标 ---
+    def layout(self):
+        a = self.get_allocation()
+        w, h = a.width, a.height
+        side = 30                        # 左右留给侧键标记的空间
+        s = min((h - 12) / IMG_H0, (w - 2 * side) / IMG_W0)
+        s = max(s, 0.05)
+        ox = round((w - IMG_W0 * s) / 2)
+        oy = round((h - IMG_H0 * s) / 2)
+        return w, h, s, ox, oy
+
+    def hit(self, x, y):
+        _w, _h, s, ox, oy = self.layout()
+        ix, iy = (x - ox) / s, (y - oy) / s
+        cx, cy, ro, ri = DPAD
+        d = math.hypot(ix - cx, iy - cy)
+        if d <= ri + 4:
+            return "ok"
+        if d <= ro + 6:
+            dx, dy = ix - cx, iy - cy
+            if abs(dy) > abs(dx):
+                return "up" if dy < 0 else "down"
+            return "left" if dx < 0 else "right"
+        for spot, (bx, by, br) in ROUND.items():
+            if math.hypot(ix - bx, iy - by) <= br + 8:
+                return spot
+        if SIDE_X - 26 <= ix <= SIDE_X + 26 / s + 8:
+            for spot, (y0, y1) in SIDE.items():
+                if y0 - 4 <= iy <= y1 + 4:
+                    return spot
+        return None
+
+    # --- 事件 ---
+    def on_click(self, _w, event):
+        spot = self.hit(event.x, event.y)
+        if spot:
+            self.ui.select("spot:" + spot, scroll=True)
+        return True
+
+    def on_motion(self, _w, event):
+        spot = self.hit(event.x, event.y)
+        if spot != self.hover:
+            self.hover = spot
+            win = self.get_window()
+            if win is not None:
+                cursor = Gdk.Cursor.new_from_name(self.get_display(), "pointer") if spot else None
+                win.set_cursor(cursor)
+            self.queue_draw()
+        return False
+
+    def on_leave(self, *_):
+        if self.hover:
+            self.hover = None
+            self.queue_draw()
+        return False
+
+    def on_tooltip(self, _w, x, y, _kb, tooltip):
+        spot = self.hit(x, y)
+        if not spot:
+            return False
+        code = self.ui.spot_code(spot)
+        if code is None:
+            tooltip.set_text("%s · 未绑定键码" % SPOTS[spot][0])
+        else:
+            tooltip.set_text("%s · %s" % (SPOTS[spot][0], ACTION_TEXT.get(self.ui.action_of(code), "")))
+        return True
+
+    # --- 绘制 ---
+    def _base(self, w, h, s, ox, oy):
+        sf = self.get_scale_factor() or 1
+        key = (w, h, sf)
+        if self._cache and self._cache[0] == key:
+            return self._cache[1]
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, int(w * sf)), max(1, int(h * sf)))
+        surf.set_device_scale(sf, sf)
+        c = cairo.Context(surf)
+        iw, ih = IMG_W0 * s, IMG_H0 * s
+        # 背后一层很淡的椭圆聚光，边缘完全淡出，让白色机身不显得贴在底色上
+        c.save()
+        c.translate(w / 2, h / 2)
+        c.scale(w / 2, h / 2)
+        grad = cairo.RadialGradient(0, -0.1, 0, 0, 0, 1)
+        grad.add_color_stop_rgba(0, 1, 1, 1, 0.055)
+        grad.add_color_stop_rgba(0.6, 1, 1, 1, 0.02)
+        grad.add_color_stop_rgba(1, 1, 1, 1, 0)
+        c.set_source(grad)
+        c.arc(0, 0, 1, 0, 2 * math.pi)
+        c.fill()
+        c.restore()
+        if self.pixbuf is not None:
+            pb = self.pixbuf.scale_simple(max(1, int(round(iw * sf))), max(1, int(round(ih * sf))),
+                                          GdkPixbuf.InterpType.HYPER)
+            img = Gdk.cairo_surface_create_from_pixbuf(pb, sf, None)
+            # 柔和投影：多次偏移叠加近似模糊
+            for r, alpha in ((14, 0.018), (9, 0.026), (5, 0.034)):
+                for k in range(12):
+                    t = 2 * math.pi * k / 12
+                    c.set_source_rgba(0, 0, 0, alpha)
+                    c.mask_surface(img, ox + r * math.cos(t), oy + 10 + r * math.sin(t))
+            c.set_source_surface(img, ox, oy)
+            c.paint()
+        else:
+            Logo.rounded(c, ox, oy, iw, ih, iw / 2)
+            c.set_source_rgb(0.9, 0.9, 0.9)
+            c.fill()
+        self._cache = (key, surf)
+        return surf
+
+    def on_draw(self, _w, cr):
+        w, h, s, ox, oy = self.layout()
+        cr.set_source_surface(self._base(w, h, s, ox, oy), 0, 0)
+        cr.paint()
+        sel = self.ui.selected_spot()
+        for spot in SPOTS:
+            code = self.ui.spot_code(spot)
+            action = self.ui.action_of(code) if code is not None else None
+            self._mark(cr, spot, s, ox, oy, code is None, MARK.get(action),
+                       spot == sel, spot == self.hover)
+        return False
+
+    def _mark(self, cr, spot, s, ox, oy, unbound, rgb, selected, hover):
+        cr.set_line_cap(cairo.LINE_CAP_ROUND)
+        if spot in ROUND or spot == "ok":
+            if spot == "ok":
+                cx, cy, r = DPAD[0], DPAD[1], DPAD[3]
+            else:
+                cx, cy, r = ROUND[spot]
+            x, y, R = ox + cx * s, oy + cy * s, r * s
+            if unbound:
+                _ring(cr, x, y, R + 4, RGB["tertiary"], 1.4, 0.9, dash=[3, 3])
+            elif rgb:
+                _ring(cr, x, y, R + 4, rgb, 2.6)
+            if selected:
+                _ring(cr, x, y, R + 8.5, SELECT, 5, 0.22)
+                _ring(cr, x, y, R + 8.5, SELECT, 2.2)
+            elif hover:
+                _ring(cr, x, y, R + 8.5, SELECT, 1.5, 0.55)
+            return
+        if spot in DIR_ANGLE:
+            cx, cy, ro, ri = DPAD
+            x, y, RO, RI = ox + cx * s, oy + cy * s, ro * s, ri * s
+            ang = DIR_ANGLE[spot]
+            if selected or hover:
+                span = math.pi / 4 - 0.05
+                cr.new_path()
+                cr.arc(x, y, RO - 3, ang - span, ang + span)
+                cr.arc_negative(x, y, RI + 7, ang + span, ang - span)
+                cr.close_path()
+                cr.set_source_rgba(SELECT[0], SELECT[1], SELECT[2], 0.16 if selected else 0.08)
+                cr.fill()
+            if unbound:
+                cr.save()
+                cr.set_dash([3, 3])
+                cr.new_path()
+                cr.arc(x, y, RO + 4, ang - 0.3, ang + 0.3)
+                cr.set_source_rgba(*RGB["tertiary"], 0.9)
+                cr.set_line_width(1.4)
+                cr.stroke()
+                cr.restore()
+            elif rgb:
+                cr.new_path()
+                cr.arc(x, y, RO + 4, ang - 0.3, ang + 0.3)
+                cr.set_source_rgb(*rgb)
+                cr.set_line_width(3)
+                cr.stroke()
+            if selected:
+                for width, alpha in ((5, 0.22), (2.2, 1.0)):
+                    cr.new_path()
+                    cr.arc(x, y, RO + 9, ang - 0.42, ang + 0.42)
+                    cr.set_source_rgba(SELECT[0], SELECT[1], SELECT[2], alpha)
+                    cr.set_line_width(width)
+                    cr.stroke()
+            return
+        if spot in SIDE:
+            y0, y1 = SIDE[spot]
+            x = ox + SIDE_X * s + 8
+            top, bot = oy + (y0 + 6) * s, oy + (y1 - 6) * s
+            if selected:
+                cr.new_path()
+                cr.move_to(x, top)
+                cr.line_to(x, bot)
+                cr.set_source_rgba(SELECT[0], SELECT[1], SELECT[2], 0.25)
+                cr.set_line_width(8)
+                cr.stroke()
+            cr.new_path()
+            cr.move_to(x, top)
+            cr.line_to(x, bot)
+            if selected:
+                cr.set_source_rgb(*SELECT)
+            elif rgb:
+                cr.set_source_rgb(*rgb)
+            else:
+                cr.set_source_rgba(1, 1, 1, 0.34 if hover else 0.18)
+            cr.set_line_width(3.5)
+            cr.stroke()
+            # 侧键小标
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
+            cr.set_font_size(11)
+            glyph = "+" if spot == "volup" else "−"
+            ext = cr.text_extents(glyph)
+            cr.set_source_rgb(*RGB["secondary"])
+            cr.move_to(x + 8, (top + bot) / 2 + ext.height / 2)
+            cr.show_text(glyph)
+
+
+# ---------------------------------------------------------------- 按键行
+class KeyRow(Gtk.EventBox):
+    """一行「按键 → 动作 → 参数」。只在键集合变化时重建，平时原地更新。"""
+
+    NAME_W, CODE_W, ACT_W, PARAM_W = 86, 50, 140, 150
+
+    def __init__(self, ui, rid):
+        super().__init__()
+        self.ui, self.rid = ui, rid
+        self.code = None
+        self.timer = None
+        self.set_visible_window(False)
+        self.box = add_class(Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10), "atv-row")
+        self.add(self.box)
+        self.connect("button-press-event", lambda *_: self.ui.select(self.rid) or False)
+
+        self.dot = Swatch("dot", 8)
+        self.box.pack_start(self.dot, False, False, 0)
+        self.name = label("", "atv-row-name", ellipsize=True)
+        self.name.set_size_request(self.NAME_W, -1)
+        self.box.pack_start(self.name, False, False, 0)
+        self.code_lab = label("", "atv-row-code")
+        self.code_lab.set_size_request(self.CODE_W, -1)
+        self.box.pack_start(self.code_lab, False, False, 0)
+
+        self.act = Gtk.Stack()
+        self.act.set_size_request(self.ACT_W, -1)
+        self.act.set_valign(Gtk.Align.CENTER)
+        self.combo = add_class(Gtk.ComboBoxText(), "atv-combo")
+        for key, text in ACTIONS:
+            self.combo.append(key, text)
+        self.combo.connect("changed", self.on_action)
+        self.combo.connect("notify::popup-shown", lambda *_: self.ui.select(self.rid))
+        self.act.add_named(self.combo, "combo")
+        self.learn_btn = button("学习键码", "small")
+        self.learn_btn.set_halign(Gtk.Align.START)
+        self.learn_btn.connect("clicked", lambda *_: self.ui.start_learn(self.rid))
+        self.act.add_named(self.learn_btn, "learn")
+        self.box.pack_start(self.act, False, False, 0)
+
+        self.param = Gtk.Stack()
+        self.param.set_size_request(self.PARAM_W, -1)
+        self.param.set_hexpand(True)
+        self.param.set_valign(Gtk.Align.CENTER)
+        self.entry = add_class(Gtk.Entry(), "atv-entry")
+        self.entry.set_width_chars(8)
+        self.entry.set_max_width_chars(26)      # 宽窗口下不无限拉长
+        self.entry.set_halign(Gtk.Align.START)
+        self.entry.connect("changed", self.on_value_changed)
+        self.entry.connect("activate", lambda *_: self.flush())
+        self.entry.connect("focus-in-event", lambda *_: self.ui.select(self.rid) or False)
+        self.entry.connect("focus-out-event", lambda *_: self.flush() or False)
+        self.param.add_named(self.entry, "entry")   # command 动作用普通输入框
+        self.app_combo = add_class(Gtk.ComboBoxText(), "atv-combo")
+        self.app_combo.set_size_request(self.PARAM_W, -1)
+        self.app_combo.connect("changed", self.on_app_changed)
+        self.app_combo.connect("notify::popup-shown", lambda *_: self.ui.select(self.rid))
+        self.param.add_named(self.app_combo, "app")
+        self.key_entry = add_class(Gtk.Entry(), "atv-entry")
+        self.key_entry.set_width_chars(8)
+        self.key_entry.set_max_width_chars(22)
+        self.key_entry.set_halign(Gtk.Align.START)
+        self.key_entry.connect("changed", self.on_value_changed)
+        self.key_entry.connect("focus-in-event", lambda *_: self.ui.select(self.rid) or False)
+        self.key_entry.connect("focus-out-event", lambda *_: self.flush() or False)
+        self.key_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.rec_btn = button("录制", "small")
+        self.rec_btn.set_tooltip_text("点一下，然后在键盘上按要发送的键")
+        self.rec_btn.connect("clicked", self.on_record)
+        self.key_box.pack_start(self.key_entry, True, True, 0)
+        self.key_box.pack_start(self.rec_btn, False, False, 0)
+        self.param.add_named(self.key_box, "key")
+        self.note = label("", "atv-row-note", ellipsize=True)
+        self.note.set_margin_start(2)
+        self.param.add_named(self.note, "none")
+        self.box.pack_start(self.param, True, True, 0)
+
+    # --- 状态同步（程序设置时不回写后端）---
+    def update(self):
+        ui = self.ui
+        kind, ident = self.rid.split(":", 1)
+        if kind == "spot":
+            name = SPOTS[ident][0]
+            code = ui.spot_code(ident)
+        else:
+            code = int(ident) if ident.isdigit() else ident
+            entry = ui.mappings().get(str(code)) or {}
+            name = entry.get("label") or ui.labels.get(str(code)) or "按键"
+        self.code = code
+        self.name.set_text(name)
+        ctx = self.code_lab.get_style_context()
+        if code is None:
+            self.code_lab.set_text("未绑定")
+            ctx.add_class("unbound")
+            waiting = bool(ui.learning) and ui.learning.get("rid") == self.rid
+            self.learn_btn.set_label("等待按键…" if waiting else "学习键码")
+            self.learn_btn.set_sensitive(not ui.learning)
+            self.act.set_visible_child_name("learn")
+            self.param.set_visible_child_name("none")
+            self.dot.set_rgb(None)
+        else:
+            self.code_lab.set_text(str(code))
+            ctx.remove_class("unbound")
+            self.act.set_visible_child_name("combo")
+            entry = ui.mappings().get(str(code)) or {}
+            action = entry.get("action", "passthrough")
+            if self.combo.get_active_id() != action:
+                ui.syncing += 1
+                self.combo.set_active_id(action)
+                ui.syncing -= 1
+            self.show_param(action)
+            if self.timer is None:
+                value = entry.get("value", "") or ""
+                target = self.key_entry if action == "key" else self.entry
+                if not target.has_focus() and target.get_text() != value:
+                    ui.syncing += 1
+                    target.set_text(value)
+                    ui.syncing -= 1
+            self.dot.set_rgb(MARK.get(action))
+        bctx = self.box.get_style_context()
+        if ui.selected == self.rid:
+            bctx.add_class("selected")
+        else:
+            bctx.remove_class("selected")
+
+    def on_record(self, *_):
+        if self.code is None:
+            return
+        self.rec_btn.set_label("按键…")
+        self.rec_btn.set_sensitive(False)
+        self.ui.key_learning = True
+        call_async("/api/learn_key", {}, lambda _r: None)
+
+    def apply_recorded(self, combo):
+        self.rec_btn.set_label("录制")
+        self.rec_btn.set_sensitive(True)
+        if not combo or self.code is None:
+            return
+        self.key_entry.set_text(combo)
+        self.ui.post_mapping(self.code, "key", combo)
+        self.ui.show_flash("已设为发送 %s" % combo, "ok")
+
+    def on_app_changed(self, combo):
+        if self.ui.syncing or self.code is None:
+            return
+        exe = combo.get_active_id()
+        if not exe:
+            return
+        self.ui.select(self.rid)
+        self.ui.post_mapping(self.code, "app", exe)
+
+    def fill_apps(self, current):
+        if self.app_combo.get_model() is None or len(self.app_combo.get_model()) < 2:
+            self.ui.syncing += 1
+            for item in self.ui.apps:
+                self.app_combo.append(item["exec"], item["name"])
+            if not self.ui.apps:
+                self.app_combo.append("", "（未找到已安装程序）")
+            self.ui.syncing -= 1
+        if current:
+            if not self.app_combo.set_active_id(current):
+                self.ui.syncing += 1
+                self.app_combo.append(current, current)
+                self.app_combo.set_active_id(current)
+                self.ui.syncing -= 1
+
+    def show_param(self, action):
+        if action == "key":
+            self.entry.set_placeholder_text("如 Return、BackSpace、ctrl+v")
+            self.param.set_visible_child_name("key")
+        elif action == "command":
+            self.entry.set_placeholder_text("shell 命令")
+            self.param.set_visible_child_name("entry")
+        elif action == "app":
+            entry = self.ui.mappings().get(str(self.code)) or {}
+            self.fill_apps(entry.get("value", ""))
+            self.param.set_visible_child_name("app")
+        else:
+            self.note.set_text(ACTION_NOTE.get(action, ""))
+            self.param.set_visible_child_name("none")
+
+    # --- 用户操作 ---
+    def on_action(self, combo):
+        if self.ui.syncing or self.code is None:
+            return
+        action = combo.get_active_id()
+        self.show_param(action)
+        self.ui.select(self.rid)
+        value = self.entry.get_text() if action in ("key", "command") else ""
+        self.ui.post_mapping(self.code, action, value)
+        if action == "key" and not value:
+            self.key_entry.grab_focus()
+        elif action == "command" and not value:
+            self.entry.grab_focus()
+
+    def on_value_changed(self, _entry):
+        if self.ui.syncing or self.code is None:
+            return
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.timer = GLib.timeout_add(700, self.flush)
+
+    def current_text(self):
+        action = self.combo.get_active_id() or "passthrough"
+        widget = self.key_entry if action == "key" else self.entry
+        return widget.get_text()
+
+    def flush(self):
+        if self.timer:
+            GLib.source_remove(self.timer)
+            self.timer = None
+        else:
+            return False
+        if self.code is not None:
+            action = self.combo.get_active_id() or "passthrough"
+            if action in ("key", "command"):
+                self.ui.post_mapping(self.code, action, self.current_text())
+        return False
+
+
+# ---------------------------------------------------------------- 主界面
+class AtvUI:
+    """界面与交互逻辑。header 与 body 分开构建，便于离屏渲染整窗。"""
+
+    def __init__(self):
+        self.config = {}
+        self.status = {}
+        self.labels = {}
+        self.selected = "spot:ok"
+        self.syncing = 0
+        self.rows = {}
+        self.row_ids = []
+        self.learning = None
+        self.key_learning = False
+        self.apps = []
+        self.apps_loaded = False
+        self.flash = None
+        self.inflight = False
+        self.last_fetch = 0.0
+        self.session_active = False
+        self.offline = False
+        self.cfg_timers = {}
+        self.test_until = 0.0
+
+        self.header = self.build_header()
+        self.body = self.build_body()
+
+    # ---------- 构建 ----------
+    def build_header(self):
+        hb = add_class(Gtk.HeaderBar(), "atv-header")
+        hb.set_show_close_button(True)
+        hb.set_custom_title(Gtk.Box())
+        brand = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        brand.pack_start(Logo(), False, False, 0)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        titles.set_valign(Gtk.Align.CENTER)
+        titles.pack_start(label("遥控器语音输入", "atv-app-title"), False, False, 0)
+        titles.pack_start(label("Chromecast Voice Remote · 虚拟麦克风", "atv-app-sub"), False, False, 0)
+        brand.pack_start(titles, False, False, 0)
+        hb.pack_start(brand)
+
+        pill = add_class(Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=9), "atv-pill")
+        pill.set_valign(Gtk.Align.CENTER)
+        self.head_dot = Swatch("dot", 9, RGB["tertiary"])
+        self.head_text = label("连接中…", "atv-pill-text", "tone-idle")
+        pill.pack_start(self.head_dot, False, False, 0)
+        pill.pack_start(self.head_text, False, False, 0)
+        hb.pack_end(pill)
+        return hb
+
+    def build_body(self):
+        body = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
+        body.set_margin_start(22)
+        body.set_margin_end(22)
+        body.set_margin_bottom(22)
+        body.set_margin_top(6)
+        remote_card = self.build_remote_card()
+        remote_card.set_hexpand(False)          # 显式设置，阻断子控件 hexpand 向上传播
+        body.pack_start(remote_card, False, False, 0)
+        mapping_card = self.build_mapping_card()
+        mapping_card.set_hexpand(True)
+        body.pack_start(mapping_card, True, True, 0)
+        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        side.set_size_request(330, -1)
+        side.set_hexpand(False)
+        side.pack_start(self.build_voice_card(), False, False, 0)
+        side.pack_start(self.build_status_card(), True, True, 0)
+        body.pack_start(side, False, False, 0)
+        return body
+
+    def build_remote_card(self):
+        c = card(spacing=12)
+        c.set_size_request(290, -1)
+        c.pack_start(title_block("遥控器", "点按键位即可选中并编辑"), False, False, 0)
+        self.remote = RemoteView(self)
+        c.pack_start(self.remote, True, True, 0)
+        c.pack_start(separator(), False, False, 0)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=8, column_homogeneous=True)
+        legend = [("ring", RGB["green"], "语音触发"), ("ring", RGB["gold"], "快捷键"),
+                  ("ring", RGB["violet"], "命令"), ("ring", RGB["red"], "禁用"),
+                  ("dash", None, "未绑定"), ("select", None, "当前选中")]
+        for i, (kind, rgb, text) in enumerate(legend):
+            item = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            item.pack_start(Swatch(kind, 13, rgb), False, False, 0)
+            item.pack_start(label(text, "atv-caption"), False, False, 0)
+            grid.attach(item, i % 3, i // 3, 1, 1)
+        c.pack_start(grid, False, False, 0)
+        c.pack_start(label("无标记的键保持原样（透传）", "atv-caption"), False, False, 0)
+        return c
+
+    def build_mapping_card(self):
+        c = card(spacing=12)
+        c.set_size_request(500, -1)
+        head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        head.pack_start(title_block("按键映射", "为每个键指定动作，修改即时生效"), True, True, 0)
+        self.reset_btn = button("恢复默认", "small")
+        self.reset_btn.set_valign(Gtk.Align.CENTER)
+        self.reset_btn.set_tooltip_text("恢复到出厂配置：方向键与确认键透传、确认键作为语音触发键、触发键为右 Ctrl")
+        self.reset_btn.connect("clicked", self.on_reset)
+        head.pack_end(self.reset_btn, False, False, 0)
+        self.learn_other_btn = button("＋ 学习新按键")
+        self.learn_other_btn.set_valign(Gtk.Align.CENTER)
+        self.learn_other_btn.connect("clicked", lambda *_: self.start_learn(None))
+        head.pack_end(self.learn_other_btn, False, False, 0)
+        c.pack_start(head, False, False, 0)
+
+        cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        cols.set_margin_start(13)
+        cols.set_margin_end(7)
+        spacer = Gtk.Box()
+        spacer.set_size_request(8, -1)
+        cols.pack_start(spacer, False, False, 0)
+        for text, width, expand in (("按键", KeyRow.NAME_W, False), ("键码", KeyRow.CODE_W, False),
+                                    ("动作", KeyRow.ACT_W, False), ("参数", KeyRow.PARAM_W, True)):
+            lab = label(text, "atv-col")
+            lab.set_size_request(width, -1)
+            cols.pack_start(lab, expand, expand, 0)
+        c.pack_start(cols, False, False, 0)
+
+        self.rows_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.rows_box.set_margin_end(4)
+        self.scroller = add_class(Gtk.ScrolledWindow(), "atv-scroll")
+        self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.scroller.set_shadow_type(Gtk.ShadowType.NONE)
+        self.scroller.add(self.rows_box)
+        self.scroller.set_vexpand(True)
+        c.pack_start(self.scroller, True, True, 0)
+
+        det = add_class(Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14), "atv-detail")
+        txt = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        txt.set_valign(Gtk.Align.CENTER)
+        self.det_title = label("", "atv-detail-title", ellipsize=True)
+        self.det_hint = label("", "atv-detail-hint", wrap=True)
+        self.det_hint.set_max_width_chars(60)
+        txt.pack_start(self.det_title, False, False, 0)
+        txt.pack_start(self.det_hint, False, False, 0)
+        det.pack_start(txt, True, True, 0)
+        btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        btns.set_valign(Gtk.Align.CENTER)
+        self.btn_relearn = button("重新学习", "ghost", "small")
+        self.btn_relearn.connect("clicked", lambda *_: self.start_learn(self.selected))
+        self.btn_unbind = button("解除绑定", "ghost", "small")
+        self.btn_unbind.connect("clicked", self.on_unbind)
+        self.btn_clear = button("清除映射", "ghost", "danger", "small")
+        self.btn_clear.connect("clicked", self.on_clear)
+        for b in (self.btn_relearn, self.btn_unbind, self.btn_clear):
+            b.set_no_show_all(True)
+            btns.pack_start(b, False, False, 0)
+        det.pack_end(btns, False, False, 0)
+        c.pack_start(det, False, False, 0)
+        return c
+
+    def build_voice_card(self):
+        c = card(spacing=14)
+        c.pack_start(title_block("语音触发",
+                                 "按下遥控器语音键时，系统同时按住下面这个键；需与闪电说的快捷键一致。"),
+                     False, False, 0)
+        form = Gtk.Grid(column_spacing=12, row_spacing=8)
+        self.form = form
+
+        def add_row(row, text, widget, unit=None):
+            lab = label(text, "atv-form-label")
+            lab.set_hexpand(True)
+            form.attach(lab, 0, row, 1, 1)
+            form.attach(widget, 1, row, 1, 1)
+            u = label(unit or "", "atv-unit")
+            u.set_size_request(18, -1)
+            form.attach(u, 2, row, 1, 1)
+
+        self.inject = add_class(Gtk.ComboBoxText(), "atv-combo")
+        for code, text in MODIFIERS:
+            self.inject.append(str(code), text)
+        self.inject.set_size_request(140, -1)
+        self.inject.connect("changed", self.on_inject)
+        add_row(0, "触发键", self.inject)
+
+        self.gain = add_class(Gtk.SpinButton.new_with_range(-20, 20, 1), "atv-spin")
+        self.gain.set_digits(0)
+        self.gain.set_size_request(140, -1)
+        self.gain.connect("value-changed", lambda w: self.on_cfg_spin("gain_db", float(w.get_value())))
+        add_row(1, "输入增益", self.gain, "dB")
+
+        self.hold = add_class(Gtk.SpinButton.new_with_range(5, 600, 5), "atv-spin")
+        self.hold.set_digits(0)
+        self.hold.set_size_request(140, -1)
+        self.hold.connect("value-changed", lambda w: self.on_cfg_spin("max_hold_s", int(w.get_value())))
+        add_row(2, "最长按住", self.hold, "秒")
+
+        self.mode = add_class(Gtk.ComboBoxText(), "atv-combo")
+        self.mode.append("toggle", "点按开始 / 再点结束")
+        self.mode.append("hold", "按住说话")
+        self.mode.set_size_request(140, -1)
+        self.mode.connect("changed", self.on_mode)
+        add_row(3, "语音方式", self.mode)
+
+        self.tap = add_class(Gtk.SpinButton.new_with_range(30, 300, 10), "atv-spin")
+        self.tap.set_digits(0)
+        self.tap.set_size_request(140, -1)
+        self.tap.connect("value-changed", lambda w: self.on_cfg_spin("tap_ms", int(w.get_value())))
+        add_row(4, "点按时长", self.tap, "ms")
+        self.syncing += 1
+        self.inject.set_active_id("97")
+        self.gain.set_value(0)
+        self.hold.set_value(60)
+        self.mode.set_active_id("toggle")
+        self.tap.set_value(90)
+        self.syncing -= 1
+        c.pack_start(form, False, False, 0)
+
+        c.pack_start(separator(), False, False, 0)
+        meter_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.sess_dot = Swatch("dot", 8, RGB["tertiary"])
+        self.sess_text = label("空闲", "atv-form-label")
+        self.db_label = label("−∞ dB", "atv-meter-db", xalign=1.0)
+        top.pack_start(self.sess_dot, False, False, 0)
+        top.pack_start(self.sess_text, False, False, 0)
+        top.pack_end(self.db_label, False, False, 0)
+        meter_box.pack_start(top, False, False, 0)
+        self.meter = LevelMeter()
+        meter_box.pack_start(self.meter, False, False, 0)
+        lohi = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        lohi.pack_start(label("低", "atv-caption"), False, False, 0)
+        lohi.pack_end(label("高", "atv-caption"), False, False, 0)
+        meter_box.pack_start(lohi, False, False, 0)
+        c.pack_start(meter_box, False, False, 0)
+
+        self.test_btn = button("测试 3 秒", "good")
+        self.test_btn.connect("clicked", self.on_test)
+        c.pack_start(self.test_btn, False, False, 0)
+        return c
+
+    def build_status_card(self):
+        c = card(spacing=14)
+        c.pack_start(title_block("连接状态"), False, False, 0)
+        grid = Gtk.Grid(column_spacing=10, row_spacing=11)
+        self.info = {}
+        for i, (key, text) in enumerate([("link", "遥控器链路"), ("adapter", "蓝牙适配器"),
+                                         ("hid", "按键设备"), ("fps", "实时帧率"),
+                                         ("last", "最近会话"), ("key", "最近按键")]):
+            dot = Swatch("dot", 8, RGB["tertiary"])
+            cap = label(text, "atv-form-label")
+            cap.set_size_request(78, -1)
+            val = label("—", "atv-value", ellipsize=True)
+            val.set_max_width_chars(14)
+            val.set_hexpand(True)
+            grid.attach(dot, 0, i, 1, 1)
+            grid.attach(cap, 1, i, 1, 1)
+            grid.attach(val, 2, i, 1, 1)
+            self.info[key] = (dot, val)
+        c.pack_start(grid, False, False, 0)
+        foot = label("后台服务 atvmic · 127.0.0.1:8760", "atv-caption")
+        c.pack_end(foot, False, False, 0)
+        return c
+
+    # ---------- 数据访问 ----------
+    def mappings(self):
+        return (self.config or {}).get("mappings") or {}
+
+    def spot_code(self, spot):
+        spots = (self.config or {}).get("hotspots") or {}
+        return spots.get(spot, SPOTS[spot][1])
+
+    def action_of(self, code):
+        if code is None:
+            return None
+        return (self.mappings().get(str(code)) or {}).get("action", "passthrough")
+
+    def selected_spot(self):
+        kind, ident = self.selected.split(":", 1)
+        return ident if kind == "spot" else None
+
+    def row_code(self, rid):
+        kind, ident = rid.split(":", 1)
+        if kind == "spot":
+            return self.spot_code(ident)
+        return int(ident) if ident.isdigit() else ident
+
+    def row_name(self, rid):
+        kind, ident = rid.split(":", 1)
+        if kind == "spot":
+            return SPOTS[ident][0]
+        entry = self.mappings().get(ident) or {}
+        return entry.get("label") or self.labels.get(ident) or "按键"
+
+    # ---------- 选择 ----------
+    def select(self, rid, scroll=False):
+        if rid not in self.rows and not rid.startswith("spot:"):
+            return
+        changed = rid != self.selected
+        self.selected = rid
+        if changed:
+            for row in self.rows.values():
+                row.update()
+            self.remote.queue_draw()
+        self.update_detail()
+        if scroll and rid in self.rows:
+            GLib.idle_add(self._scroll_to, rid)
+        # 点图中未绑定的键时，直接进入学习状态，省掉再点一次「学习键码」
+        if (changed and rid.startswith("spot:") and self.row_code(rid) is None
+                and not self.learning and not self.offline):
+            GLib.timeout_add(120, lambda: (self.start_learn(rid), False)[1])
+
+    def _scroll_to(self, rid):
+        row = self.rows.get(rid)
+        if row is not None:
+            res = row.translate_coordinates(self.rows_box, 0, 0)
+            if res and res[0]:
+                y, h = res[2], row.get_allocated_height()
+                self.scroller.get_vadjustment().clamp_page(max(0, y - 6), y + h + 6)
+        return False
+
+    # ---------- 行管理 ----------
+    def sync_rows(self):
+        known = {str(self.spot_code(s)) for s in SPOTS if self.spot_code(s) is not None}
+        others = sorted((c for c in self.mappings() if str(c) not in known),
+                        key=lambda c: (0, int(c)) if str(c).isdigit() else (1, str(c)))
+        ids = ["spot:" + s for s in ROW_ORDER] + ["code:%s" % c for c in others]
+        if ids != self.row_ids:
+            for child in self.rows_box.get_children():
+                self.rows_box.remove(child)
+            old = self.rows
+            self.rows = {}
+            for rid in ids:
+                if others and rid == "code:%s" % others[0]:
+                    sec = label("其他按键", "atv-section")
+                    sec.set_margin_top(10)
+                    sec.set_margin_start(4)
+                    self.rows_box.pack_start(sec, False, False, 0)
+                row = old.get(rid) or KeyRow(self, rid)
+                self.rows[rid] = row
+                self.rows_box.pack_start(row, False, False, 0)
+            self.row_ids = ids
+            self.rows_box.show_all()
+            if self.selected not in self.rows:
+                self.selected = "spot:ok"
+        for row in self.rows.values():
+            row.update()
+
+    # ---------- 详情栏 ----------
+    def update_detail(self):
+        rid = self.selected
+        name = self.row_name(rid)
+        code = self.row_code(rid)
+        is_spot = rid.startswith("spot:")
+        spot = rid.split(":", 1)[1] if is_spot else None
+        if code is None:
+            self.det_title.set_markup("%s  <span foreground='%s' size='small'>未绑定键码</span>"
+                                      % (esc(name), PAL["amber"]))
+            hint = "还没识别到这个键的键码。点「学习键码」，再按一下遥控器上的实体键。"
+        else:
+            action = self.action_of(code)
+            self.det_title.set_markup("%s  <span foreground='%s' size='small'>键码 %s · %s</span>"
+                                      % (esc(name), PAL["tertiary"], esc(code), esc(ACTION_TEXT.get(action, action))))
+            hint = ACTION_HINT.get(action, "")
+        tone = None
+        if self.offline:
+            hint, tone = "后台服务 atvmic 没有响应，界面会自动重试。", "bad"
+        elif self.learning:
+            target = self.learning.get("rid")
+            hint = ("正在学习：请按一下遥控器上的「%s」键…" % self.row_name(target)
+                    if target else "正在学习：请按一下遥控器上的任意键…")
+            tone = "info"
+        elif self.flash and self.flash[2] > time.time():
+            hint, tone = self.flash[0], self.flash[1]
+        self.det_hint.set_text(hint)
+        set_tone(self.det_hint, tone)
+
+        custom = is_spot and spot in ((self.config or {}).get("hotspots") or {})
+        has_map = code is not None and str(code) in self.mappings()
+        self.btn_relearn.set_label("学习键码" if code is None else "重新学习")
+        self.btn_relearn.set_visible(is_spot)
+        self.btn_unbind.set_visible(bool(custom))
+        self.btn_clear.set_label("移除" if not is_spot else "清除映射")
+        self.btn_clear.set_visible(has_map)
+        learning = self.learning is not None
+        for b in (self.btn_relearn, self.btn_unbind, self.btn_clear, self.learn_other_btn):
+            b.set_sensitive(not learning and not self.offline)
+
+    def refresh_rows(self):
+        for row in self.rows.values():
+            row.update()
+
+    def show_flash(self, text, tone, seconds=3.5):
+        self.flash = (text, tone, time.time() + seconds)
+        self.update_detail()
+        GLib.timeout_add(int(seconds * 1000) + 50, lambda: self.update_detail() or False)
+
+    # ---------- 用户操作 ----------
+    def post_mapping(self, code, action, value):
+        call_async("/api/mapping", {"code": str(code), "action": action, "value": value},
+                   self._after_post)
+
+    def _after_post(self, result):
+        if isinstance(result, dict) and "error" in result:
+            self.show_flash("保存失败：%s" % result["error"][:60], "bad")
+        self.fetch()
+
+    def on_clear(self, *_):
+        code = self.row_code(self.selected)
+        if code is not None:
+            call_async("/api/mapping/delete", {"code": str(code)}, self._after_post)
+
+    def on_unbind(self, *_):
+        spot = self.selected_spot()
+        if spot:
+            call_async("/api/hotspot/clear", {"hotspot": spot}, self._after_post)
+
+    def start_learn(self, rid):
+        hotspot = rid.split(":", 1)[1] if rid and rid.startswith("spot:") else None
+        if rid:
+            self.select(rid)
+        self.learning = {"rid": rid if hotspot else None, "hotspot": hotspot,
+                         "since": None, "until": time.time() + 25}
+        self.refresh_rows()
+        self.update_detail()
+
+        def done(result):
+            if not self.learning:
+                return
+            if "error" in result:
+                self.learning = None
+                self.refresh_rows()
+                self.show_flash("无法开始学习：服务没有响应", "bad")
+                return
+            self.learning["since"] = time.time()
+        call_async("/api/learn", {"hotspot": hotspot} if hotspot else {}, done)
+
+    def top_window(self):
+        w = self.header.get_toplevel() if self.header is not None else None
+        return w if isinstance(w, Gtk.Window) else None
+
+    def on_reset(self, *_):
+        dlg = Gtk.MessageDialog(transient_for=self.top_window(), modal=True,
+                                message_type=Gtk.MessageType.QUESTION,
+                                buttons=Gtk.ButtonsType.NONE,
+                                text="恢复出厂默认配置？")
+        dlg.format_secondary_text(
+            "将把按键映射重置为：方向键等透传、确认键作为发送键（回车），"
+            "按住语音键直接说话；触发键设为右 Ctrl、增益 0 dB、最长按住 60 秒。\n"
+            "自定义的键码绑定和映射会被清除。")
+        dlg.add_button("取消", Gtk.ResponseType.CANCEL)
+        dlg.add_button("恢复默认", Gtk.ResponseType.OK)
+        resp = dlg.run()
+        dlg.destroy()
+        if resp != Gtk.ResponseType.OK:
+            return
+
+        def done(result):
+            if "error" in result:
+                self.show_flash("恢复默认失败：服务没有响应", "bad")
+            else:
+                self.show_flash("已恢复出厂默认配置", "ok")
+                self.fetch()
+        call_async("/api/reset", {}, done)
+
+    def on_inject(self, combo):
+        if self.syncing or combo.get_active_id() is None:
+            return
+        call_async("/api/config", {"inject_key": int(combo.get_active_id())}, self._after_post)
+
+    def on_mode(self, combo):
+        if self.syncing or combo.get_active_id() is None:
+            return
+        call_async("/api/config", {"voice_mode": combo.get_active_id()}, lambda _r: self.fetch())
+
+    def on_cfg_spin(self, key, value):
+        if self.syncing:
+            return
+        old = self.cfg_timers.pop(key, None)
+        if old:
+            GLib.source_remove(old)
+
+        def flush():
+            self.cfg_timers.pop(key, None)
+            call_async("/api/config", {key: value}, self._after_post)
+            return False
+        self.cfg_timers[key] = GLib.timeout_add(500, flush)
+
+    def on_test(self, *_):
+        self.test_until = time.time() + 3.2
+        self.test_btn.set_sensitive(False)
+        self.test_btn.set_label("测试中…")
+        call_async("/api/test", {}, lambda _r: self.fetch())
+        GLib.timeout_add(3300, self._end_test)
+
+    def _end_test(self):
+        self.test_btn.set_label("测试 3 秒")
+        self.test_btn.set_sensitive(not self.offline)
+        return False
+
+    # ---------- 刷新 ----------
+    def tick(self):
+        interval = 0.15 if (self.session_active or time.time() < self.test_until) else 0.8
+        if not self.inflight and time.monotonic() - self.last_fetch >= interval:
+            self.fetch()
+        if not self.session_active:
+            self.meter.push(0, False)
+        return True
+
+    def fetch(self):
+        if self.inflight:
+            return False
+        self.inflight = True
+        started = time.time()
+        call_async("/api/status", None, lambda st: self.apply(st, started))
+        return False
+
+    def apply(self, status, started):
+        self.inflight = False
+        self.last_fetch = time.monotonic()
+        if "error" in status:
+            self.set_offline(True)
+            return
+        self.set_offline(False)
+        self.status = status
+        self.config = status.get("config") or {}
+        self.labels = status.get("labels") or {}
+        link = status.get("link") or {}
+        sess = status.get("session") or {}
+        hid = status.get("hid") or {}
+        self.session_active = bool(sess.get("active"))
+
+        st = link.get("state", "init")
+        if self.session_active:
+            head_tone, head_text = "warn", "录音中"
+        else:
+            head_tone = {"ready": "good", "waiting": "warn", "init": "warn"}.get(st, "bad")
+            head_text = STATE_TEXT.get(st, st)
+        self.head_text.set_text(head_text)
+        set_tone(self.head_text, head_tone)
+        self.head_dot.set_rgb(TONE_RGB[head_tone])
+
+        # 电平
+        peak = sess.get("peak", 0) or 0
+        self.meter.push(peak, self.session_active)
+        if self.session_active and peak > 0:
+            db = round(20 * math.log10(min(peak, 32767) / 32767.0))
+            self.db_label.set_text("%s%d dB" % ("−" if db < 0 else "", abs(db)))
+            self.sess_text.set_text("录音中 · %.1f 帧/秒" % (sess.get("fps") or 0))
+            self.sess_dot.set_rgb(RGB["amber"])
+        else:
+            self.db_label.set_text("−∞ dB")
+            self.sess_text.set_text("录音中" if self.session_active else "空闲 · 按住语音键开始")
+            self.sess_dot.set_rgb(RGB["amber"] if self.session_active else RGB["tertiary"])
+
+        # 状态列表
+        def put(key, text, tone):
+            dot, val = self.info[key]
+            val.set_text(text)
+            val.set_tooltip_text(text if len(text) > 18 else None)
+            dot.set_rgb(TONE_RGB[tone])
+        put("link", STATE_TEXT.get(st, st), {"ready": "good", "waiting": "warn", "init": "warn"}.get(st, "bad"))
+        adapter = (link.get("adapter") or "").replace("/org/bluez/", "")
+        put("adapter", adapter or "未找到", "good" if adapter else "bad")
+        dev = hid.get("device") or ""
+        put("hid", (dev + (" · 已接管" if hid.get("grabbed") else "")) if dev else "未找到", "good" if dev else "warn")
+        fps = sess.get("fps") or 0
+        if self.session_active:
+            put("fps", "%.1f 帧/秒 · 需 62.5" % fps, "good" if fps >= 55 else "warn")
+        else:
+            put("fps", "空闲", "idle")
+        last = sess.get("last")
+        put("last", "%s · %.1f 秒 · %d 帧" % (last["at"], last["duration"], last["frames"]) if last else "暂无",
+            "idle")
+        lk = hid.get("last_key")
+        put("key", "%s（%s）%s" % (lk["name"], lk["code"], lk["at"]) if lk else "暂无", "idle")
+
+        # 表单：用户正在编辑时不覆盖
+        self.syncing += 1
+        try:
+            ik = str(self.config.get("inject_key", 97))
+            if self.inject.get_active_id() != ik:
+                if not self.inject.set_active_id(ik):
+                    self.inject.append(ik, "键码 %s" % ik)
+                    self.inject.set_active_id(ik)
+            if "gain_db" not in self.cfg_timers and not self.gain.has_focus():
+                self.gain.set_value(float(self.config.get("gain_db", 0) or 0))
+            if "max_hold_s" not in self.cfg_timers and not self.hold.has_focus():
+                self.hold.set_value(float(self.config.get("max_hold_s", 60) or 60))
+            vm = str(self.config.get("voice_mode", "toggle"))
+            if self.mode.get_active_id() != vm:
+                self.mode.set_active_id(vm)
+            if "tap_ms" not in self.cfg_timers and not self.tap.has_focus():
+                self.tap.set_value(float(self.config.get("tap_ms", 90) or 90))
+        finally:
+            self.syncing -= 1
+
+        # 录制按键的结果
+        kl = status.get("key_learn") or {}
+        if self.key_learning and kl.get("result"):
+            self.key_learning = False
+            combo = kl["result"]
+            for row in self.rows.values():
+                if row.rec_btn.get_label() == "按键…":
+                    row.apply_recorded(combo)
+                    break
+        elif self.key_learning and not kl.get("on") and kl.get("until") and kl["until"] < time.time():
+            self.key_learning = False
+            for row in self.rows.values():
+                if row.rec_btn.get_label() == "按键…":
+                    row.rec_btn.set_label("录制")
+                    row.rec_btn.set_sensitive(True)
+                    break
+
+        # 学习结果
+        learn = status.get("learn") or {}
+        if self.learning and self.learning.get("since") and started >= self.learning["since"]:
+            res = learn.get("result")
+            if res:
+                spot = self.learning.get("hotspot")
+                self.learning = None
+                self.config = status.get("config") or {}
+                self.sync_rows()
+                self.select("spot:" + spot if spot else "code:%s" % res["code"], scroll=True)
+                self.show_flash("已学习：%s（键码 %s）" % (res.get("name"), res.get("code")), "good")
+            elif not learn.get("on") or time.time() > self.learning["until"]:
+                self.learning = None
+                self.show_flash("没有收到按键，请再试一次", "warn")
+
+        self.sync_rows()
+        self.update_detail()
+        self.remote.queue_draw()
+
+    def set_offline(self, offline):
+        if offline == self.offline and offline:
+            return
+        self.offline = offline
+        if offline:
+            self.head_text.set_text("无法连接服务")
+            set_tone(self.head_text, "bad")
+            self.head_dot.set_rgb(RGB["red"])
+            self.session_active = False
+            self.update_detail()
+        self.test_btn.set_sensitive(not offline and time.time() >= self.test_until)
+        self.form.set_sensitive(not offline)
+        self.rows_box.set_sensitive(not offline)
+
+    def load_apps(self):
+        def done(result):
+            if isinstance(result, dict) and result.get("apps"):
+                self.apps = result["apps"]
+                for row in self.rows.values():
+                    row.apps_loaded = False
+            self.apps_loaded = True
+            return False
+        call_async("/api/apps", None, done)
+
+    def start(self):
+        self.load_apps()
+        self.sync_rows()
+        self.update_detail()
+        GLib.timeout_add(150, self.tick)
+        self.fetch()
+
+
+class Window(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="遥控器语音输入")
+        add_class(self, "atv")
+        self.set_default_size(1280, 820)
+        self.ui = AtvUI()
+        self.set_titlebar(self.ui.header)
+        self.add(self.ui.body)
+        self.ui.start()
+
+
+def main():
+    GLib.set_prgname("atvmic-ui")
+    GLib.set_application_name("遥控器语音输入")
+    install_css()
+    ensure_service()
+    win = Window()
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    main()

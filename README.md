@@ -122,6 +122,16 @@ bluetoothctl
 - 界面依赖 GTK3，没有 GTK4 版本
 - 配置接口默认只监听 `127.0.0.1`，仅供本机界面使用；如果需要远程访问，请自行加反向代理与鉴权
 
+## 开发与测试
+
+源码在 `atvmic/`，测试在 `tests/`。测试需要在真实 Linux 环境（BlueZ + PipeWire + GTK3）里跑，macOS 上无法运行：
+
+```bash
+ATVMIC_TEST_HOST=user@host bash tests/run_all.sh
+```
+
+五组共 104 项：语音键状态机、守护进程映射、链路恢复、界面交互、真实设备端到端。细节见 [tests/README.md](tests/README.md)。
+
 ## 相关文档
 
 - [架构与数据流](docs/architecture.md)

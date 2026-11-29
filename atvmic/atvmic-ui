@@ -11,6 +11,7 @@ import os
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.request
 
 import cairo
@@ -40,7 +41,15 @@ ACTION_HINT = {
     "trigger": "按下开始/再按结束（点按模式），或按住说话（按住模式）。",
     "key": "按下时发送参数里的组合键，例如 ctrl+v、Return。",
     "command": "按下时执行参数里的 shell 命令。",
+    "app": "按下时启动所选程序。",
     "disabled": "吞掉这个键，不产生任何效果。",
+}
+# 需要参数的动作：参数填好之前不写入后端，按键保持原来的动作
+VALUE_ACTIONS = ("key", "command", "app")
+PENDING_HINT = {
+    "key": "还没生效：在参数里填要发送的键（如 BackSpace、ctrl+v）后回车，或点「录制」再在键盘上按一下。",
+    "command": "还没生效：在参数里填要执行的命令。",
+    "app": "还没生效：在参数里选择要启动的程序。",
 }
 # 不需要参数的动作，在参数列给一句淡色说明
 ACTION_NOTE = {"trigger": "点按开始 / 再按结束", "disabled": "已屏蔽",
@@ -124,6 +133,8 @@ separator.atv-sep { background-color: @atv_line_soft; min-height: 1px; min-width
 .atv-row-name { font-size: 13px; font-weight: 500; }
 .atv-row-code { font-family: monospace; font-size: 11px; color: @atv_tertiary; }
 .atv-row-code.unbound { color: @atv_amber; font-family: "Noto Sans CJK SC", sans-serif; }
+.atv-row-code.channel { color: @atv_tertiary; font-family: "Noto Sans CJK SC", sans-serif; }
+.atv-row-fixed { font-size: 12.5px; color: @atv_green; }
 .atv-row-note { font-size: 12px; color: @atv_tertiary; }
 
 .atv-detail {
@@ -287,6 +298,8 @@ SPOTS = {
     "power": ("电源", 116), "source": ("信源", None),
     "volup": ("音量+", 115), "voldown": ("音量−", 114),
 }
+# 走 ATVV 语音通道的键位：不产生键盘事件，不绑定键码，动作固定为语音触发
+CHANNEL_SPOTS = ("voice",)
 ROW_ORDER = ["voice", "ok", "up", "down", "left", "right", "back", "home",
              "mute", "yt", "nf", "power", "source", "volup", "voldown"]
 
@@ -319,8 +332,16 @@ def call(path, payload=None, timeout=3.0):
         data = json.dumps(payload).encode()
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(API + path, data=data, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode())
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        # 后端拒绝（例如参数无效）时把它给的原因带回来，而不是只显示 HTTP 400
+        try:
+            body = json.loads(exc.read().decode())
+        except Exception:                             # noqa: BLE001
+            body = {}
+        return {"error": body.get("error") or "HTTP %d" % exc.code, "status": exc.code}
 
 
 def call_async(path, payload=None, done=None):
@@ -569,7 +590,9 @@ class RemoteView(Gtk.DrawingArea):
         if not spot:
             return False
         code = self.ui.spot_code(spot)
-        if code is None:
+        if spot in CHANNEL_SPOTS:
+            tooltip.set_text("%s · 语音触发（语音通道）" % SPOTS[spot][0])
+        elif code is None:
             tooltip.set_text("%s · 未绑定键码" % SPOTS[spot][0])
         else:
             tooltip.set_text("%s · %s" % (SPOTS[spot][0], ACTION_TEXT.get(self.ui.action_of(code), "")))
@@ -623,9 +646,12 @@ class RemoteView(Gtk.DrawingArea):
         sel = self.ui.selected_spot()
         for spot in SPOTS:
             code = self.ui.spot_code(spot)
-            action = self.ui.action_of(code) if code is not None else None
-            self._mark(cr, spot, s, ox, oy, code is None, MARK.get(action),
-                       spot == sel, spot == self.hover)
+            if spot in CHANNEL_SPOTS:
+                unbound, rgb = False, MARK["trigger"]
+            else:
+                action = self.ui.action_of(code) if code is not None else None
+                unbound, rgb = code is None, MARK.get(action)
+            self._mark(cr, spot, s, ox, oy, unbound, rgb, spot == sel, spot == self.hover)
         return False
 
     def _mark(self, cr, spot, s, ox, oy, unbound, rgb, selected, hover):
@@ -715,7 +741,11 @@ class RemoteView(Gtk.DrawingArea):
 
 # ---------------------------------------------------------------- 按键行
 class KeyRow(Gtk.EventBox):
-    """一行「按键 → 动作 → 参数」。只在键集合变化时重建，平时原地更新。"""
+    """一行「按键 → 动作 → 参数」。只在键集合变化时重建，平时原地更新。
+
+    需要参数的动作（发送快捷键 / 执行命令 / 启动程序）在参数填好之前处于「待填写」状态：
+    下拉框显示新动作，但不写入后端，按键继续按原来的动作工作；参数被后端接受后才生效。
+    """
 
     NAME_W, CODE_W, ACT_W, PARAM_W = 86, 50, 140, 150
 
@@ -724,6 +754,8 @@ class KeyRow(Gtk.EventBox):
         self.ui, self.rid = ui, rid
         self.code = None
         self.timer = None
+        self.pending = None             # 待填写参数的动作 id
+        self.key_dirty = False
         self.set_visible_window(False)
         self.box = add_class(Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10), "atv-row")
         self.add(self.box)
@@ -751,6 +783,9 @@ class KeyRow(Gtk.EventBox):
         self.learn_btn.set_halign(Gtk.Align.START)
         self.learn_btn.connect("clicked", lambda *_: self.ui.start_learn(self.rid))
         self.act.add_named(self.learn_btn, "learn")
+        self.fixed = label(ACTION_TEXT["trigger"], "atv-row-fixed")
+        self.fixed.set_margin_start(2)
+        self.act.add_named(self.fixed, "fixed")     # 语音键：动作固定
         self.box.pack_start(self.act, False, False, 0)
 
         self.param = Gtk.Stack()
@@ -761,7 +796,8 @@ class KeyRow(Gtk.EventBox):
         self.entry.set_width_chars(8)
         self.entry.set_max_width_chars(26)      # 宽窗口下不无限拉长
         self.entry.set_halign(Gtk.Align.START)
-        self.entry.connect("changed", self.on_value_changed)
+        self.entry.set_placeholder_text("shell 命令")
+        self.entry.connect("changed", self.on_command_changed)
         self.entry.connect("activate", lambda *_: self.flush())
         self.entry.connect("focus-in-event", lambda *_: self.ui.select(self.rid) or False)
         self.entry.connect("focus-out-event", lambda *_: self.flush() or False)
@@ -775,12 +811,15 @@ class KeyRow(Gtk.EventBox):
         self.key_entry.set_width_chars(8)
         self.key_entry.set_max_width_chars(22)
         self.key_entry.set_halign(Gtk.Align.START)
-        self.key_entry.connect("changed", self.on_value_changed)
+        self.key_entry.set_placeholder_text("如 BackSpace、ctrl+v")
+        # 快捷键只在回车或离开输入框时提交，不在打字途中保存半截组合
+        self.key_entry.connect("changed", self.on_key_changed)
+        self.key_entry.connect("activate", lambda *_: self.commit_key())
         self.key_entry.connect("focus-in-event", lambda *_: self.ui.select(self.rid) or False)
-        self.key_entry.connect("focus-out-event", lambda *_: self.flush() or False)
+        self.key_entry.connect("focus-out-event", lambda *_: self.commit_key() or False)
         self.key_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         self.rec_btn = button("录制", "small")
-        self.rec_btn.set_tooltip_text("点一下，然后在键盘上按要发送的键")
+        self.rec_btn.set_tooltip_text("点一下，然后在键盘上按要发送的键或组合键")
         self.rec_btn.connect("clicked", self.on_record)
         self.key_box.pack_start(self.key_entry, True, True, 0)
         self.key_box.pack_start(self.rec_btn, False, False, 0)
@@ -791,6 +830,10 @@ class KeyRow(Gtk.EventBox):
         self.box.pack_start(self.param, True, True, 0)
 
     # --- 状态同步（程序设置时不回写后端）---
+    def is_channel(self):
+        kind, ident = self.rid.split(":", 1)
+        return kind == "spot" and ident in CHANNEL_SPOTS
+
     def update(self):
         ui = self.ui
         kind, ident = self.rid.split(":", 1)
@@ -804,7 +847,16 @@ class KeyRow(Gtk.EventBox):
         self.code = code
         self.name.set_text(name)
         ctx = self.code_lab.get_style_context()
-        if code is None:
+        if self.is_channel():
+            self.code_lab.set_text("语音通道")
+            ctx.remove_class("unbound")
+            ctx.add_class("channel")
+            self.act.set_visible_child_name("fixed")
+            mode = (ui.config or {}).get("voice_mode", "toggle")
+            self.note.set_text("点按开始 / 再按结束" if mode == "toggle" else "按住说话")
+            self.param.set_visible_child_name("none")
+            self.dot.set_rgb(MARK["trigger"])
+        elif code is None:
             self.code_lab.set_text("未绑定")
             ctx.add_class("unbound")
             waiting = bool(ui.learning) and ui.learning.get("rid") == self.rid
@@ -819,50 +871,61 @@ class KeyRow(Gtk.EventBox):
             self.act.set_visible_child_name("combo")
             entry = ui.mappings().get(str(code)) or {}
             action = entry.get("action", "passthrough")
-            if self.combo.get_active_id() != action:
+            if self.pending == action:
+                self.pending = None     # 后端已经是这个动作（例如录制直接写入），不再待填写
+            shown = self.pending or action
+            if self.combo.get_active_id() != shown:
                 ui.syncing += 1
-                self.combo.set_active_id(action)
+                self.combo.set_active_id(shown)
                 ui.syncing -= 1
-            self.show_param(action)
-            if self.timer is None:
-                value = entry.get("value", "") or ""
-                target = self.key_entry if action == "key" else self.entry
-                if not target.has_focus() and target.get_text() != value:
-                    ui.syncing += 1
-                    target.set_text(value)
-                    ui.syncing -= 1
-            self.dot.set_rgb(MARK.get(action))
+            self.show_param(shown)
+            value = entry.get("value", "") or ""
+            if action == "key" and not self.key_dirty and not self.key_entry.has_focus() \
+                    and self.key_entry.get_text() != value:
+                ui.syncing += 1
+                self.key_entry.set_text(value)
+                ui.syncing -= 1
+            if action == "command" and self.timer is None and not self.entry.has_focus() \
+                    and self.entry.get_text() != value:
+                ui.syncing += 1
+                self.entry.set_text(value)
+                ui.syncing -= 1
+            self.dot.set_rgb(MARK.get(action))      # 圆点跟随已生效的动作
+        recording = ui.key_learning == self.rid
+        self.rec_btn.set_label("取消" if recording else "录制")
+        self.rec_btn.set_sensitive(recording or not ui.key_learning)
         bctx = self.box.get_style_context()
         if ui.selected == self.rid:
             bctx.add_class("selected")
         else:
             bctx.remove_class("selected")
 
-    def on_record(self, *_):
+    def committed(self):
         if self.code is None:
-            return
-        self.rec_btn.set_label("按键…")
-        self.rec_btn.set_sensitive(False)
-        self.ui.key_learning = True
-        call_async("/api/learn_key", {}, lambda _r: None)
+            return {}
+        return self.ui.mappings().get(str(self.code)) or {}
 
-    def apply_recorded(self, combo):
-        self.rec_btn.set_label("录制")
-        self.rec_btn.set_sensitive(True)
-        if not combo or self.code is None:
-            return
-        self.key_entry.set_text(combo)
-        self.ui.post_mapping(self.code, "key", combo)
-        self.ui.show_flash("已设为发送 %s" % combo, "ok")
+    def candidate(self, action):
+        if action == "key":
+            return self.key_entry.get_text().strip()
+        if action == "command":
+            return self.entry.get_text().strip()
+        if action == "app":
+            return self.app_combo.get_active_id() or ""
+        return ""
 
-    def on_app_changed(self, combo):
-        if self.ui.syncing or self.code is None:
-            return
-        exe = combo.get_active_id()
-        if not exe:
-            return
-        self.ui.select(self.rid)
-        self.ui.post_mapping(self.code, "app", exe)
+    def show_param(self, action):
+        if action == "key":
+            self.param.set_visible_child_name("key")
+        elif action == "command":
+            self.param.set_visible_child_name("entry")
+        elif action == "app":
+            cur = self.committed()
+            self.fill_apps(cur.get("value", "") if cur.get("action") == "app" else "")
+            self.param.set_visible_child_name("app")
+        else:
+            self.note.set_text(ACTION_NOTE.get(action, ""))
+            self.param.set_visible_child_name("none")
 
     def fill_apps(self, current):
         if self.app_combo.get_model() is None or len(self.app_combo.get_model()) < 2:
@@ -872,53 +935,87 @@ class KeyRow(Gtk.EventBox):
             if not self.ui.apps:
                 self.app_combo.append("", "（未找到已安装程序）")
             self.ui.syncing -= 1
-        if current:
+        if current and self.app_combo.get_active_id() != current:
+            self.ui.syncing += 1
             if not self.app_combo.set_active_id(current):
-                self.ui.syncing += 1
                 self.app_combo.append(current, current)
                 self.app_combo.set_active_id(current)
-                self.ui.syncing -= 1
-
-    def show_param(self, action):
-        if action == "key":
-            self.entry.set_placeholder_text("如 Return、BackSpace、ctrl+v")
-            self.param.set_visible_child_name("key")
-        elif action == "command":
-            self.entry.set_placeholder_text("shell 命令")
-            self.param.set_visible_child_name("entry")
-        elif action == "app":
-            entry = self.ui.mappings().get(str(self.code)) or {}
-            self.fill_apps(entry.get("value", ""))
-            self.param.set_visible_child_name("app")
-        else:
-            self.note.set_text(ACTION_NOTE.get(action, ""))
-            self.param.set_visible_child_name("none")
+            self.ui.syncing -= 1
 
     # --- 用户操作 ---
     def on_action(self, combo):
         if self.ui.syncing or self.code is None:
             return
         action = combo.get_active_id()
-        self.show_param(action)
         self.ui.select(self.rid)
-        value = self.entry.get_text() if action in ("key", "command") else ""
-        self.ui.post_mapping(self.code, action, value)
-        if action == "key" and not value:
-            self.key_entry.grab_focus()
-        elif action == "command" and not value:
-            self.entry.grab_focus()
+        self.show_param(action)
+        self.pending = None
+        if action in VALUE_ACTIONS:
+            value = self.candidate(action)
+            if value:
+                self.pending = action   # 等后端确认；被拒绝就停在待填写
+                self.commit(action, value)
+            else:
+                self.set_pending(action)
+                if action == "key":
+                    self.key_entry.grab_focus()
+                elif action == "command":
+                    self.entry.grab_focus()
+        else:
+            self.pending = None
+            self.ui.post_mapping(self.code, action, "")
 
-    def on_value_changed(self, _entry):
+    def set_pending(self, action):
+        self.pending = action
+        self.ui.update_detail()
+
+    def commit(self, action, value):
+        """把参数交给后端校验；被拒绝时保持待填写并显示原因，原映射不受影响。"""
+        code = self.code
+
+        def done(result):
+            if isinstance(result, dict) and "error" in result:
+                if self.combo.get_active_id() == action:
+                    self.pending = action
+                self.ui.show_flash("没有保存：%s" % result["error"], "bad", seconds=5)
+            elif self.pending == action:
+                self.pending = None
+            self.ui.fetch()
+        self.ui.post_mapping(code, action, value, done)
+
+    def restore(self, widget, cur):
+        self.ui.syncing += 1
+        widget.set_text(cur.get("value", "") or "")
+        self.ui.syncing -= 1
+        self.ui.show_flash("参数不能为空，已恢复为原来的 %s" % (cur.get("value") or ""), "warn")
+
+    def on_key_changed(self, _entry):
+        if not self.ui.syncing:
+            self.key_dirty = True
+
+    def commit_key(self):
+        if not self.key_dirty or self.code is None:
+            return False
+        self.key_dirty = False
+        if self.combo.get_active_id() != "key":
+            return False
+        value = self.candidate("key")
+        cur = self.committed()
+        if not value:
+            if cur.get("action") == "key":
+                self.restore(self.key_entry, cur)     # 不保存空值，保持原来的按键
+            return False
+        if cur.get("action") == "key" and cur.get("value") == value and not self.pending:
+            return False
+        self.commit("key", value)
+        return False
+
+    def on_command_changed(self, _entry):
         if self.ui.syncing or self.code is None:
             return
         if self.timer:
             GLib.source_remove(self.timer)
         self.timer = GLib.timeout_add(700, self.flush)
-
-    def current_text(self):
-        action = self.combo.get_active_id() or "passthrough"
-        widget = self.key_entry if action == "key" else self.entry
-        return widget.get_text()
 
     def flush(self):
         if self.timer:
@@ -926,11 +1023,34 @@ class KeyRow(Gtk.EventBox):
             self.timer = None
         else:
             return False
-        if self.code is not None:
-            action = self.combo.get_active_id() or "passthrough"
-            if action in ("key", "command"):
-                self.ui.post_mapping(self.code, action, self.current_text())
+        if self.code is not None and self.combo.get_active_id() == "command":
+            value = self.candidate("command")
+            cur = self.committed()
+            if not value:
+                if cur.get("action") == "command":
+                    self.restore(self.entry, cur)
+                else:
+                    self.set_pending("command")
+            elif not (cur.get("action") == "command" and cur.get("value") == value and not self.pending):
+                self.commit("command", value)
         return False
+
+    def on_app_changed(self, combo):
+        if self.ui.syncing or self.code is None:
+            return
+        exe = combo.get_active_id()
+        if not exe:
+            return
+        self.ui.select(self.rid)
+        self.commit("app", exe)
+
+    def on_record(self, *_):
+        if self.code is None:
+            return
+        if self.ui.key_learning == self.rid:
+            self.ui.cancel_record()
+        elif not self.ui.key_learning:
+            self.ui.start_record(self.rid, self.code)
 
 
 # ---------------------------------------------------------------- 主界面
@@ -946,7 +1066,8 @@ class AtvUI:
         self.rows = {}
         self.row_ids = []
         self.learning = None
-        self.key_learning = False
+        self.key_learning = None        # 正在录制要发送按键的行 id
+        self.key_learn_since = None
         self.apps = []
         self.apps_loaded = False
         self.flash = None
@@ -1193,6 +1314,8 @@ class AtvUI:
         return (self.config or {}).get("mappings") or {}
 
     def spot_code(self, spot):
+        if spot in CHANNEL_SPOTS:
+            return None                 # 语音键不绑定键码；旧配置里误绑的值一律忽略
         spots = (self.config or {}).get("hotspots") or {}
         return spots.get(spot, SPOTS[spot][1])
 
@@ -1233,8 +1356,15 @@ class AtvUI:
             GLib.idle_add(self._scroll_to, rid)
         # 点图中未绑定的键时，直接进入学习状态，省掉再点一次「学习键码」
         if (changed and rid.startswith("spot:") and self.row_code(rid) is None
+                and rid.split(":", 1)[1] not in CHANNEL_SPOTS
                 and not self.learning and not self.offline):
-            GLib.timeout_add(120, lambda: (self.start_learn(rid), False)[1])
+            GLib.timeout_add(120, self._auto_learn, rid)
+
+    def _auto_learn(self, rid):
+        # 120 ms 内用户已经点了别的键，就不再进入学习，也不把选中拽回来
+        if self.selected == rid and not self.learning and not self.offline:
+            self.start_learn(rid)
+        return False
 
     def _scroll_to(self, rid):
         row = self.rows.get(rid)
@@ -1279,7 +1409,15 @@ class AtvUI:
         code = self.row_code(rid)
         is_spot = rid.startswith("spot:")
         spot = rid.split(":", 1)[1] if is_spot else None
-        if code is None:
+        channel = is_spot and spot in CHANNEL_SPOTS
+        row = self.rows.get(rid)
+        tone = None
+        if channel:
+            self.det_title.set_markup("%s  <span foreground='%s' size='small'>语音通道 · %s</span>"
+                                      % (esc(name), PAL["tertiary"], esc(ACTION_TEXT["trigger"])))
+            hint = ("语音键走遥控器的语音通道，不产生键盘事件，不需要也不能绑定键码。"
+                    "点按还是按住说话，在右侧「语音方式」里切换。")
+        elif code is None:
             self.det_title.set_markup("%s  <span foreground='%s' size='small'>未绑定键码</span>"
                                       % (esc(name), PAL["amber"]))
             hint = "还没识别到这个键的键码。点「学习键码」，再按一下遥控器上的实体键。"
@@ -1288,9 +1426,16 @@ class AtvUI:
             self.det_title.set_markup("%s  <span foreground='%s' size='small'>键码 %s · %s</span>"
                                       % (esc(name), PAL["tertiary"], esc(code), esc(ACTION_TEXT.get(action, action))))
             hint = ACTION_HINT.get(action, "")
-        tone = None
+            if row is not None and row.pending:
+                hint = "%s 在那之前这个键仍按「%s」处理。" % (
+                    PENDING_HINT[row.pending], ACTION_TEXT.get(action, action))
+                tone = "warn"
         if self.offline:
             hint, tone = "后台服务 atvmic 没有响应，界面会自动重试。", "bad"
+        elif self.key_learning:
+            hint = ("正在录制：请在键盘上按下要发送的键或组合键（例如 ctrl+shift+t），"
+                    "全部松开后自动保存。录制期间键盘按键不会传给其他程序；点「取消」放弃。")
+            tone = "info"
         elif self.learning:
             target = self.learning.get("rid")
             hint = ("正在学习：请按一下遥控器上的「%s」键…" % self.row_name(target)
@@ -1304,11 +1449,11 @@ class AtvUI:
         custom = is_spot and spot in ((self.config or {}).get("hotspots") or {})
         has_map = code is not None and str(code) in self.mappings()
         self.btn_relearn.set_label("学习键码" if code is None else "重新学习")
-        self.btn_relearn.set_visible(is_spot)
-        self.btn_unbind.set_visible(bool(custom))
+        self.btn_relearn.set_visible(is_spot and not channel)
+        self.btn_unbind.set_visible(bool(custom) and not channel)
         self.btn_clear.set_label("移除" if not is_spot else "清除映射")
         self.btn_clear.set_visible(has_map)
-        learning = self.learning is not None
+        learning = self.learning is not None or self.key_learning is not None
         for b in (self.btn_relearn, self.btn_unbind, self.btn_clear, self.learn_other_btn):
             b.set_sensitive(not learning and not self.offline)
 
@@ -1322,9 +1467,31 @@ class AtvUI:
         GLib.timeout_add(int(seconds * 1000) + 50, lambda: self.update_detail() or False)
 
     # ---------- 用户操作 ----------
-    def post_mapping(self, code, action, value):
+    def post_mapping(self, code, action, value, done=None):
         call_async("/api/mapping", {"code": str(code), "action": action, "value": value},
-                   self._after_post)
+                   done or self._after_post)
+
+    def start_record(self, rid, code):
+        """录制要发送的按键：后端读物理键盘，录到后直接写入这个键的映射。"""
+        self.key_learning = rid
+        self.key_learn_since = None
+        self.select(rid)
+        self.refresh_rows()
+        self.update_detail()
+
+        def done(result):
+            if self.key_learning != rid:
+                return
+            if "error" in result:
+                self.key_learning = None
+                self.refresh_rows()
+                self.show_flash("无法开始录制：%s" % result["error"], "bad")
+                return
+            self.key_learn_since = time.time()
+        call_async("/api/learn_key", {"code": str(code)}, done)
+
+    def cancel_record(self):
+        call_async("/api/learn_key/cancel", {}, lambda _r: self.fetch())
 
     def _after_post(self, result):
         if isinstance(result, dict) and "error" in result:
@@ -1521,28 +1688,32 @@ class AtvUI:
         finally:
             self.syncing -= 1
 
-        # 录制按键的结果
+        # 录制按键的结果（后端已经写入映射，这里只更新界面）
         kl = status.get("key_learn") or {}
-        if self.key_learning and kl.get("result"):
-            self.key_learning = False
-            combo = kl["result"]
-            for row in self.rows.values():
-                if row.rec_btn.get_label() == "按键…":
-                    row.apply_recorded(combo)
-                    break
-        elif self.key_learning and not kl.get("on") and kl.get("until") and kl["until"] < time.time():
-            self.key_learning = False
-            for row in self.rows.values():
-                if row.rec_btn.get_label() == "按键…":
-                    row.rec_btn.set_label("录制")
-                    row.rec_btn.set_sensitive(True)
-                    break
+        if (self.key_learning and self.key_learn_since and started >= self.key_learn_since
+                and not kl.get("on")):
+            rid = self.key_learning
+            self.key_learning = None
+            self.key_learn_since = None
+            row = self.rows.get(rid)
+            if kl.get("result"):
+                if row is not None:
+                    row.pending = None
+                    row.key_dirty = False
+                self.show_flash("已设为发送 %s" % kl["result"], "good")
+            elif kl.get("error") != "已取消":
+                self.show_flash(kl.get("error") or "没有收到键盘按键", "warn")
 
         # 学习结果
         learn = status.get("learn") or {}
         if self.learning and self.learning.get("since") and started >= self.learning["since"]:
             res = learn.get("result")
-            if res:
+            if res and res.get("conflict"):
+                self.learning = None
+                other = res["conflict"]
+                self.show_flash("这个键（键码 %s）已经绑定在「%s」上，没有修改" % (
+                    res.get("code"), SPOTS.get(other, (other,))[0]), "warn", seconds=5)
+            elif res:
                 spot = self.learning.get("hotspot")
                 self.learning = None
                 self.config = status.get("config") or {}

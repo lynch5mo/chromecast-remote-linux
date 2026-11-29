@@ -4,3 +4,5 @@ config.json
 *.btsnoop
 *.wav
 *.png.bak
+__pycache__/
+*.pyc

@@ -25,58 +25,213 @@ CONFIG_DIR = os.path.join(HOME, ".config", "atvmic")
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 
 
+# ---------------------------------------------------------------- 按键模型
+# 一个按键名对应一个 evdev 键码。可发送的键 = 可录制的键 = KEY_NAMES 里的键码，
+# 三处共用同一张表，保证「录到的一定能发出去、写进配置的一定能解析」。
+
+# 常用写法 → evdev 短名。只做补充，不覆盖 evdev 自带的名字。
+KEY_ALIASES = {
+    "ctrl": "leftctrl", "control": "leftctrl", "lctrl": "leftctrl", "rctrl": "rightctrl",
+    "alt": "leftalt", "lalt": "leftalt", "ralt": "rightalt", "altgr": "rightalt",
+    "shift": "leftshift", "lshift": "leftshift", "rshift": "rightshift",
+    "super": "leftmeta", "meta": "leftmeta", "win": "leftmeta", "cmd": "leftmeta",
+    "rsuper": "rightmeta",
+    "return": "enter", "escape": "esc", "period": "dot", "del": "delete", "ins": "insert",
+    "pgup": "pageup", "pgdn": "pagedown", "caps": "capslock",
+}
+# 沿用旧版的写法：option 指 Alt（会盖掉 evdev 自带的 KEY_OPTION，旧配置里的 option 含义不变）
+KEY_ALIAS_OVERRIDES = {"option": "leftalt"}
+
+# 修饰键：录制结果里的写法与先后顺序
+MODIFIER_CANON = [
+    (29, "ctrl"), (97, "rightctrl"), (42, "shift"), (54, "rightshift"),
+    (56, "alt"), (100, "rightalt"), (125, "super"), (126, "rightmeta"),
+]
+MODIFIER_CODES = {code for code, _ in MODIFIER_CANON}
+
+# 一个键码有多个 evdev 名时，显示用哪一个
+PRIMARY_OVERRIDE = {113: "mute"}
+
+
 def _build_key_names():
     """从 evdev 反查按键名 → 键码，避免手写表出现错位。"""
     names = {}
     k_max = int(getattr(evdev.ecodes, "KEY_MAX", 767))
     for code, aliases in evdev.ecodes.KEY.items():
+        # 排除 KEY_RESERVED(0)、KEY_MAX、KEY_CNT：它们不是真实按键，放进 uinput 会报 EINVAL
         if not isinstance(code, int) or not (0 < code < k_max):
             continue
         items = aliases if isinstance(aliases, (list, tuple)) else [aliases]
         for alias in items:
-            if not isinstance(alias, str):
-                continue
-            short = alias.replace("KEY_", "").lower()
-            if short:
-                names.setdefault(short, code)
-    extra = {
-        "ctrl": names.get("leftctrl"), "control": names.get("leftctrl"),
-        "lctrl": names.get("leftctrl"), "rctrl": names.get("rightctrl"),
-        "alt": names.get("leftalt"), "lalt": names.get("leftalt"),
-        "ralt": names.get("rightalt"), "option": names.get("leftalt"),
-        "shift": names.get("leftshift"), "lshift": names.get("leftshift"),
-        "rshift": names.get("rightshift"),
-        "super": names.get("leftmeta"), "meta": names.get("leftmeta"),
-        "win": names.get("leftmeta"), "cmd": names.get("leftmeta"),
-        "return": names.get("enter"), "enter": names.get("enter"),
-        "esc": names.get("escape"), "escape": names.get("escape"),
-        "delete": names.get("delete"), "backspace": names.get("backspace"),
-        "pageup": names.get("pageup"), "pagedown": names.get("pagedown"),
-        "space": names.get("space"), "tab": names.get("tab"),
-        "minus": names.get("minus"), "equal": names.get("equal"),
-        "comma": names.get("comma"), "period": names.get("dot"),
-        "slash": names.get("slash"), "semicolon": names.get("semicolon"),
-        "apostrophe": names.get("apostrophe"), "grave": names.get("grave"),
-        "backslash": names.get("backslash"),
-    }
-    return {k: v for k, v in {**names, **extra}.items() if v is not None}
+            if isinstance(alias, str) and alias.startswith("KEY_") and len(alias) > 4:
+                names.setdefault(alias[4:].lower(), code)
+    for alias, target in KEY_ALIASES.items():
+        if target in names:
+            names.setdefault(alias, names[target])
+    for alias, target in KEY_ALIAS_OVERRIDES.items():
+        if target in names:
+            names[alias] = names[target]
+    return names
 
 
 KEY_NAMES = _build_key_names()
+INJECTABLE = frozenset(KEY_NAMES.values())
 
 
-def parse_combo(expr):
-    """把 "ctrl+shift+t" 这类写法解析成 evdev 键码列表。"""
-    codes = []
+def _build_primary_names():
+    prim = {}
+    for name, code in KEY_NAMES.items():        # 插入顺序：evdev 原名在前，别名在后
+        prim.setdefault(code, name)
+    for code, name in MODIFIER_CANON:
+        prim[code] = name
+    prim.update({c: n for c, n in PRIMARY_OVERRIDE.items() if c in prim})
+    return prim
+
+
+PRIMARY_NAME = _build_primary_names()
+
+
+def parse_combo_checked(expr):
+    """解析 "ctrl+shift+t" 这类写法。返回 (键码列表, 无法识别的片段列表)，大小写与空格不敏感。"""
+    codes, bad = [], []
     for token in str(expr or "").replace(" ", "").split("+"):
         if not token:
             continue
         code = KEY_NAMES.get(token.lower())
-        if code is None and token.isdigit():
+        if code is None and token.isdigit() and int(token) in INJECTABLE:
             code = int(token)
-        if code is not None:
+        if code is None:
+            bad.append(token)
+        elif code not in codes:
             codes.append(code)
-    return codes
+    return codes, bad
+
+
+def parse_combo(expr):
+    """严格解析：任何一段无法识别就整体作废，避免只发出半个组合键。"""
+    codes, bad = parse_combo_checked(expr)
+    return [] if bad else codes
+
+
+def format_combo(codes):
+    """把键码列表写成规范的组合键文本：修饰键在前（固定顺序），其余按原顺序。"""
+    order = [c for c, _ in MODIFIER_CANON]
+    mods = sorted({c for c in codes if c in MODIFIER_CODES}, key=order.index)
+    rest = []
+    for c in codes:
+        if c not in MODIFIER_CODES and c not in rest:
+            rest.append(c)
+    return "+".join(PRIMARY_NAME.get(c, str(c)) for c in mods + rest)
+
+
+ACTION_IDS = ("passthrough", "trigger", "key", "command", "app", "disabled")
+VALUE_ACTIONS = ("key", "command", "app")
+EMPTY_VALUE_ERROR = {
+    "key": "请填写要发送的按键，例如 BackSpace、ctrl+v，或点「录制」",
+    "command": "请填写要执行的命令",
+    "app": "请选择要启动的程序",
+}
+
+
+def check_mapping(action, value=None):
+    """校验一条映射。返回 (可保存的条目, 错误说明)；错误说明为 None 表示可用。
+
+    需要参数的动作（发送按键 / 执行命令 / 启动程序）参数为空或无法解析时一律拒绝，
+    这样配置里不会出现「选了动作却什么也不做」的条目。
+    """
+    if action not in ACTION_IDS:
+        return None, "未知动作：%s" % action
+    if action not in VALUE_ACTIONS:
+        return {"action": action}, None
+    text = str(value or "").strip()
+    if not text:
+        return None, EMPTY_VALUE_ERROR[action]
+    if action == "key":
+        codes, bad = parse_combo_checked(text)
+        if bad:
+            return None, "无法识别的按键：%s" % "、".join(bad)
+        if not codes:
+            return None, EMPTY_VALUE_ERROR["key"]
+    return {"action": action, "value": text}, None
+
+
+class ComboTracker:
+    """录制组合键的纯逻辑：逐个喂入按键事件，所有键松开时给出组合键文本。
+
+    - 只认可发送的键码（INJECTABLE），鼠标键、手柄键等 BTN_* 一律忽略；
+    - 第一个非修饰键决定组合键，此时按着的修饰键是它的修饰；
+    - 只按了修饰键就松开，结果就是这些修饰键本身（例如单独的 super）；
+    - 录制开始前已经按着的键，松开时不计入。
+    """
+
+    def __init__(self):
+        self.down = []
+        self.mods = []
+        self.main = None
+        self.mods_at_main = []
+
+    def feed(self, code, value):
+        if code not in INJECTABLE or value not in (0, 1):
+            return None
+        if value == 1:
+            if code in self.down:
+                return None
+            self.down.append(code)
+            if code in MODIFIER_CODES:
+                if self.main is None and code not in self.mods:
+                    self.mods.append(code)
+            elif self.main is None:
+                self.main = code
+                self.mods_at_main = [c for c in self.down if c in MODIFIER_CODES]
+            return None
+        if code not in self.down:
+            return None
+        self.down.remove(code)
+        if self.down:
+            return None
+        if self.main is not None:
+            return format_combo(self.mods_at_main + [self.main])
+        if self.mods:
+            return format_combo(self.mods)
+        return None
+
+
+BUS_VIRTUAL = 0x06
+POINTER_AXES = {
+    "rel": {evdev.ecodes.REL_X, evdev.ecodes.REL_Y},
+    "abs": {evdev.ecodes.ABS_X, evdev.ecodes.ABS_Y},
+}
+
+
+def keyboard_devices():
+    """录制用的键盘设备：有完整字母区的设备，排除本程序和遥控器自己的设备、纯软件注入设备。
+
+    不按「有没有 REL/ABS」排除：不少键盘（例如带旋钮的 Lucky65）同时声明了滚轮或音量轴。
+    返回 [(InputDevice, 能否独占)]；带指针 X/Y 轴的设备只读不独占，免得录制时鼠标失灵。
+    """
+    need = {evdev.ecodes.KEY_A, evdev.ecodes.KEY_Z, evdev.ecodes.KEY_SPACE, evdev.ecodes.KEY_ENTER}
+    found = []
+    for path in evdev.list_devices():
+        try:
+            dev = evdev.InputDevice(path)
+        except Exception:
+            continue
+        try:
+            name = (dev.name or "").lower()
+            caps = dev.capabilities()
+            keys = set(caps.get(evdev.ecodes.EV_KEY, []))
+            rel = set(caps.get(evdev.ecodes.EV_REL, []))
+            abs_ = {a[0] if isinstance(a, tuple) else a for a in caps.get(evdev.ecodes.EV_ABS, [])}
+            skip = (dev.info.bustype == BUS_VIRTUAL or name.startswith("atvmic")
+                    or "chromecast" in name or not need <= keys)
+        except Exception:
+            skip = True
+        if skip:
+            dev.close()
+            continue
+        pointer = bool(rel & POINTER_AXES["rel"] or abs_ & POINTER_AXES["abs"])
+        found.append((dev, not pointer))
+    return found
 
 DEFAULTS = {
     "address": "",              # 留空表示自动发现第一台 ATVV 遥控器
@@ -117,6 +272,59 @@ DEFAULT_HOTSPOTS = {
     "back": 158, "home": 172, "mute": 113,
     "volup": 115, "voldown": 114, "power": 116,
 }
+# 走 ATVV 语音通道的键位：没有键盘事件，不能也不需要绑定键码
+CHANNEL_HOTSPOTS = ("voice",)
+
+# ---------------------------------------------------------------- 链路维护策略
+# 本服务从不主动断开或连接蓝牙设备。遥控器休眠断开是正常现象，按任意键它会经 BlueZ 的
+# 自动回连回来。服务只处理一种不一致：BlueZ 显示「已连接且服务已解析」，本服务却没有可用的
+# 订阅。此时重新订阅，第 n 次之后至少等 SUBSCRIBE_BACKOFF[n-1] 秒，最多 SUBSCRIBE_MAX_ATTEMPTS
+# 次；用完就停，等遥控器下一次重新连接（新的连接周期）再从头计数。
+SUBSCRIBE_BACKOFF = (2, 4, 8, 16, 32)
+SUBSCRIBE_MAX_ATTEMPTS = len(SUBSCRIBE_BACKOFF) + 1
+SUBSCRIBE_HEALTHY_S = 30        # 订阅稳定这么久，才把尝试计数清零
+HALF_OPEN_NOTE_S = 15           # 「已连接但服务未解析」持续这么久，记一条说明（不做任何操作）
+
+
+def pick_device(cands, current=None):
+    """同一台遥控器可能在多个适配器上都有配对记录，挑要跟随的那个设备对象。
+
+    服务已解析 > 已连接 > 当前正在跟随的 > 路径顺序。只读判断，不改变任何蓝牙状态。
+    """
+    if not cands:
+        return None
+
+    def rank(c):
+        level = 0 if (c["connected"] and c["resolved"]) else (1 if c["connected"] else 2)
+        return (level, 0 if c["path"] == current else 1, c["path"])
+    return sorted(cands, key=rank)[0]
+
+
+def sanitize_config(cfg):
+    """修正配置里不可执行的条目，返回修正说明列表（空列表表示无改动）。
+
+    - 参数为空或无法解析的「发送按键 / 执行命令 / 启动程序」改为透传，保留标签；
+    - 语音键位上的键码绑定移除（语音键不产生键盘事件，绑上的一定是别的键）。
+    """
+    notes = []
+    maps = dict(cfg.get("mappings") or {})
+    for code, entry in list(maps.items()):
+        entry = entry if isinstance(entry, dict) else {}
+        _fixed, err = check_mapping(entry.get("action", "passthrough"), entry.get("value"))
+        if err:
+            new = {"action": "passthrough"}
+            if entry.get("label"):
+                new["label"] = entry["label"]
+            maps[code] = new
+            notes.append("按键 %s 的映射不可执行（%s），已改为透传" % (code, err))
+    spots = dict(cfg.get("hotspots") or {})
+    for spot in CHANNEL_HOTSPOTS:
+        if spot in spots:
+            notes.append("语音键走语音通道，移除了误绑到它上面的键码 %s" % spots.pop(spot))
+    if notes:
+        cfg["mappings"] = maps
+        cfg["hotspots"] = spots
+    return notes
 
 
 def default_config():
@@ -230,6 +438,14 @@ def load_config():
             save_config(cfg)
         except Exception:
             pass
+    notes = sanitize_config(cfg)
+    if notes:
+        for note in notes:
+            log(note)
+        try:
+            save_config(cfg)
+        except Exception:
+            pass
     return cfg
 
 
@@ -297,9 +513,23 @@ class Daemon:
         self.gain = 10 ** (float(self.cfg["gain_db"]) / 20.0)
         self.ui = None          # 透传用的 uinput
         self.injector = None
-        self.half_open_since = time.time()
-        self.key_learn = {"on": False, "until": 0.0, "result": None}
-        self.last_recover = 0.0
+        self.injector_lock = threading.Lock()
+        # 链路维护状态（见 maintain_link）
+        self.sub_path = None            # 当前订阅所属的设备对象
+        self.sub_attempts = 0
+        self.sub_next_try = 0.0
+        self.sub_since = 0.0
+        self.sub_gave_up = False
+        self.sub_last_err = None
+        self.epoch_key = None           # 当前「已连接且已解析」的设备对象；变化即新的连接周期
+        self.half_open = None           # (设备对象, 开始时间, 是否已记录)
+        self.bluez_seen = {}
+        self.noted = set()
+        self.kick_pending = False
+        # 录制「要发送的按键」：code 是要写入的遥控器键码，result 是录到的组合键文本
+        self.key_learn = {"on": False, "until": 0.0, "result": None, "error": None, "code": None}
+        self.key_learn_evt = threading.Event()
+        self.warned = set()
         self.awaiting_start = 0.0   # 刚发过 MIC_OPEN，接下来的 AUDIO_START 是回应而不是新按键
         self.pcm_q = queue.Queue(maxsize=64)
         self.dropped = 0
@@ -311,43 +541,55 @@ class Daemon:
     def is_trigger(self, code):
         return self.mapping(code).get("action") == "trigger"
 
-    # ---------------- BlueZ ----------------
-    def find_dev_path(self):
-        """按配置的地址找设备；地址留空时自动发现第一台暴露 ATVV 服务的遥控器。"""
-        want = str(self.cfg.get("address") or "").upper()
-        try:
-            om = Gio.DBusProxy.new_sync(self.bus, Gio.DBusProxyFlags.NONE, None,
-                                        "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", None)
-            objects = om.call_sync("GetManagedObjects", None, Gio.DBusCallFlags.NONE,
-                                   4000, None).unpack()[0]
-            fallback = None
-            for path, ifs in objects.items():
-                dev = ifs.get("org.bluez.Device1")
-                if not dev:
-                    continue
-                addr = str(dev.get("Address", "")).upper()
-                if want and addr == want:
-                    self.link["adapter"] = path.split("/dev_")[0]
-                    return path
-                if not want and fallback is None:
-                    uuids = [str(u).lower() for u in (dev.get("UUIDs") or [])]
-                    if any(u.startswith("ab5e0001") for u in uuids):
-                        fallback = path
-            if fallback:
-                self.cfg["address"] = fallback.rsplit("dev_", 1)[-1].replace("_", ":")
-                self.link["adapter"] = fallback.split("/dev_")[0]
-                log("自动发现遥控器 %s" % self.cfg["address"])
-                return fallback
-        except Exception:
-            pass
-        return None
+    def effective(self, code):
+        """按键实际执行的动作。配置里不可执行的条目按透传处理（正常情况下加载和保存时已经拦下）。"""
+        m = self.mapping(code)
+        fixed, err = check_mapping(m.get("action", "passthrough"), m.get("value"))
+        if err:
+            if code not in self.warned:
+                self.warned.add(code)
+                log("按键 %s 的映射不可执行（%s），按透传处理" % (code, err))
+            return {"action": "passthrough"}
+        return fixed
 
-    def collect_chars(self, dev_path):
+    # ---------------- BlueZ ----------------
+    def bluez_devices(self):
+        """BlueZ 里这台遥控器的全部设备对象（每个适配器各一个），附带连接与服务解析状态。"""
+        om = Gio.DBusProxy.new_sync(self.bus, Gio.DBusProxyFlags.NONE, None,
+                                    "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", None)
+        objects = om.call_sync("GetManagedObjects", None, Gio.DBusCallFlags.NONE,
+                               4000, None).unpack()[0]
+        want = str(self.cfg.get("address") or "").upper()
+        cands = []
+        for path, ifs in objects.items():
+            dev = ifs.get("org.bluez.Device1")
+            if not dev:
+                continue
+            addr = str(dev.get("Address", "")).upper()
+            if want:
+                if addr != want:
+                    continue
+            elif not any(str(u).lower().startswith("ab5e0001") for u in (dev.get("UUIDs") or [])):
+                continue
+            cands.append({"path": path, "adapter": path.split("/dev_")[0], "address": addr,
+                          "connected": bool(dev.get("Connected")),
+                          "resolved": bool(dev.get("ServicesResolved"))})
+        if not want and cands:
+            # 地址留空：自动发现第一台暴露 ATVV 服务的遥控器，之后只跟这个地址
+            first = sorted(cands, key=lambda c: c["path"])[0]["address"]
+            self.cfg["address"] = first
+            log("自动发现遥控器 %s" % first)
+            cands = [c for c in cands if c["address"] == first]
+        return cands, objects
+
+    def collect_chars(self, dev_path, objects=None):
         chars = {}
         try:
-            om = Gio.DBusProxy.new_sync(self.bus, Gio.DBusProxyFlags.NONE, None,
-                                        "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", None)
-            for path, ifs in om.call_sync("GetManagedObjects", None, Gio.DBusCallFlags.NONE, 4000, None).unpack()[0].items():
+            if objects is None:
+                om = Gio.DBusProxy.new_sync(self.bus, Gio.DBusProxyFlags.NONE, None,
+                                            "org.bluez", "/", "org.freedesktop.DBus.ObjectManager", None)
+                objects = om.call_sync("GetManagedObjects", None, Gio.DBusCallFlags.NONE, 4000, None).unpack()[0]
+            for path, ifs in objects.items():
                 if not path.startswith(dev_path + "/service"):
                     continue
                 ch = ifs.get("org.bluez.GattCharacteristic1")
@@ -396,76 +638,162 @@ class Daemon:
             self.fds = {}
             self.chars = {}
             self.tx = None
+            self.sub_path = None
             self.link["subscribed"] = False
             self.link["state"] = why
         self.stop_session("link-down")
 
-    def maintain_link(self):
-        dev_path = self.find_dev_path()
-        if not dev_path:
-            with self.lock:
-                self.link.update(state="absent", connected=False, resolved=False)
-            return
+    def note_once(self, key, msg):
+        if key not in self.noted:
+            self.noted.add(key)
+            log(msg)
+
+    def note_bluez(self, cands):
+        """BlueZ 侧状态一变就记一行，便于事后对照（只读）。"""
+        seen = {c["path"]: (c["connected"], c["resolved"]) for c in cands}
+        for path, st in sorted(seen.items()):
+            if self.bluez_seen.get(path) != st:
+                text = "已连接，服务已解析" if st == (True, True) else ("已连接，服务未解析" if st[0] else "未连接")
+                log("蓝牙 %s：%s" % (path.split("/")[-2] if "/dev_" in path else path, text))
+        self.bluez_seen = seen
+
+    def maintain_link(self, now=None):
+        """链路维护：只跟随 BlueZ 的状态，从不主动断开或连接设备（策略见文件顶部「链路维护策略」）。"""
+        now = time.time() if now is None else now
         try:
-            dev = Gio.DBusProxy.new_sync(self.bus, Gio.DBusProxyFlags.NONE, None,
-                                         "org.bluez", dev_path, "org.bluez.Device1", None)
-            c = dev.get_cached_property("Connected")
-            r = dev.get_cached_property("ServicesResolved")
-            connected = bool(c and c.get_boolean())
-            resolved = bool(r and r.get_boolean())
-        except Exception:
-            connected = resolved = False
+            cands, objects = self.bluez_devices()
+        except Exception as exc:
+            self.note_once("bluez-read", "读取 BlueZ 状态失败: %s" % str(exc)[:80])
+            return
+        self.note_bluez(cands)
+        cur = pick_device(cands, self.link.get("peer"))
+        if cur is None:
+            if self.fds:
+                self.drop_link("absent")
+            with self.lock:
+                self.link.update(state="absent", connected=False, resolved=False, peer="",
+                                 adapter="", devices=[])
+            return
+        ready = cur["connected"] and cur["resolved"]
+        epoch = cur["path"] if ready else None
+        if epoch != self.epoch_key:
+            self.epoch_key = epoch
+            if epoch is not None:       # 新的连接周期：订阅计数从头来
+                self.sub_attempts, self.sub_next_try, self.sub_gave_up = 0, 0.0, False
+                self.sub_last_err = None
         with self.lock:
-            self.link.update(connected=connected, resolved=resolved, peer=dev_path)
-        if not (connected and resolved):
+            self.link.update(connected=cur["connected"], resolved=cur["resolved"], peer=cur["path"],
+                             adapter=cur["adapter"],
+                             devices=[{"adapter": c["adapter"].rsplit("/", 1)[-1], "connected": c["connected"],
+                                       "resolved": c["resolved"]} for c in cands],
+                             attempts=self.sub_attempts, gave_up=self.sub_gave_up)
+        if self.fds and self.sub_path != cur["path"]:
+            self.drop_link("not-ready")     # 遥控器改从另一个适配器连上了，旧订阅作废
+        if not ready:
             if self.fds:
                 self.drop_link("not-ready")
-            self.link["state"] = "waiting"
-            # 半连接（Connected 真、服务未解析）超过 10 秒就主动断开重连一次
-            now = time.time()
-            if connected and not resolved:
-                if now - self.half_open_since > 10 and now - self.last_recover > 30:
-                    self.last_recover = now
-                    self.half_open_since = now
-                    log("服务未解析超过 10 秒，尝试断开重连")
-                    try:
-                        dev.call_sync("Disconnect", None, Gio.DBusCallFlags.NONE, 5000, None)
-                    except Exception:
-                        pass
-                    time.sleep(1.0)
-                    try:
-                        dev.call_sync("Connect", None, Gio.DBusCallFlags.NONE, 8000, None)
-                    except Exception as exc:
-                        log("重连失败: %s" % str(exc)[:70])
-                elif now - self.half_open_since > 10:
-                    pass
+            with self.lock:
+                self.link["state"] = "waiting"
+            if cur["connected"]:
+                # 已连接但服务未解析：BlueZ 内部过程，不是本服务能修的；不断开，只记录
+                if not self.half_open or self.half_open[0] != cur["path"]:
+                    self.half_open = (cur["path"], now, False)
+                elif not self.half_open[2] and now - self.half_open[1] > HALF_OPEN_NOTE_S:
+                    self.half_open = (cur["path"], self.half_open[1], True)
+                    log("蓝牙 %s：已连接但服务超过 %d 秒仍未解析；本服务不主动断开，"
+                        "等 BlueZ 完成或遥控器重新连接" % (cur["adapter"].rsplit("/", 1)[-1], HALF_OPEN_NOTE_S))
             else:
-                self.half_open_since = now
+                self.half_open = None
             return
+        self.half_open = None
         if self.fds:
-            self.link["state"] = "ready"
+            with self.lock:
+                self.link["state"] = "ready"
+            if self.sub_attempts and now - self.sub_since > SUBSCRIBE_HEALTHY_S:
+                self.sub_attempts = 0
             return
-        chars = self.collect_chars(dev_path)
-        if not all(k in chars for k in ("tx", "audio", "ctl")):
-            self.link["state"] = "no-atvv"
+        # 不一致：BlueZ 已就绪，本服务没有订阅 → 重新订阅（有退避与次数上限）
+        if self.sub_gave_up:
+            with self.lock:
+                self.link["state"] = "subscribe-failed"
             return
-        try:
-            self.tx = Gio.DBusProxy.new_sync(self.bus, Gio.DBusProxyFlags.NONE, None,
-                                             "org.bluez", chars["tx"], "org.bluez.GattCharacteristic1", None)
-            cfd = self.acquire(chars["ctl"])
-            afd = self.acquire(chars["audio"])
-        except Exception as exc:
-            log("订阅失败: %s" % str(exc)[:80])
-            self.link["state"] = "subscribe-failed"
+        if now < self.sub_next_try:
             return
+        if self.sub_attempts >= SUBSCRIBE_MAX_ATTEMPTS:
+            # 失败和「订阅上了又立刻断」都计数，同一连接周期内用完就停
+            self.sub_gave_up = True
+            log("本次连接内已订阅 %d 次仍未保持住（最后：%s），停止重试；遥控器下次重新连接时再试"
+                % (self.sub_attempts, self.sub_last_err or "订阅后立即断开"))
+            with self.lock:
+                self.link.update(state="subscribe-failed", gave_up=True)
+            return
+        self.sub_attempts += 1
+        self.sub_next_try = now + SUBSCRIBE_BACKOFF[min(self.sub_attempts, len(SUBSCRIBE_BACKOFF)) - 1]
+        err = self.subscribe(cur, objects)
         with self.lock:
+            self.link["attempts"] = self.sub_attempts
+        if err is None:
+            self.sub_since = now
+            return
+        self.sub_last_err = err
+        log("订阅失败（第 %d 次：%s）%s" % (self.sub_attempts, err,
+            "，%d 秒后重试" % int(self.sub_next_try - now) if self.sub_attempts < SUBSCRIBE_MAX_ATTEMPTS else ""))
+        with self.lock:
+            self.link["state"] = "no-atvv" if err == "no-atvv" else "subscribe-failed"
+
+    def subscribe(self, cur, objects=None):
+        """订阅 ATVV 的控制与音频通知。成功返回 None，失败返回原因（已获取的 fd 会关掉，不留半个订阅）。"""
+        chars = self.collect_chars(cur["path"], objects)
+        if not all(k in chars for k in ("tx", "audio", "ctl")):
+            return "no-atvv"
+        got = []
+        try:
+            tx = Gio.DBusProxy.new_sync(self.bus, Gio.DBusProxyFlags.NONE, None,
+                                        "org.bluez", chars["tx"], "org.bluez.GattCharacteristic1", None)
+            got.append(self.acquire(chars["ctl"]))
+            got.append(self.acquire(chars["audio"]))
+        except Exception as exc:
+            for fd in got:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            return str(exc)[:80]
+        cfd, afd = got
+        with self.lock:
+            self.tx = tx
             self.chars = chars
             self.fds = {cfd: "ctl", afd: "audio"}
+            self.sub_path = cur["path"]
             self.link["subscribed"] = True
             self.link["state"] = "ready"
         threading.Thread(target=self.read_loop, args=(dict(self.fds),), daemon=True).start()
         self.write_tx(bytes([0x0A, 0x01, 0x00, 0x00, 0x03, 0x03]), "request")
-        log("已订阅 %s" % self.cfg["address"])
+        log("已订阅 %s（%s）" % (cur["address"], cur["adapter"].rsplit("/", 1)[-1]))
+        return None
+
+    def watch_bluez(self):
+        """BlueZ 设备属性一变（连接、服务解析）就立即维护链路，不必等 2 秒轮询。只订阅信号，不调用任何方法。"""
+        def on_signal(_conn, _sender, path, _iface, _signal, _params, *_data):
+            addr = str(self.cfg.get("address") or "").upper().replace(":", "_")
+            if addr and not path.endswith("dev_" + addr):
+                return
+            self.kick()
+        try:
+            self.bus.signal_subscribe("org.bluez", "org.freedesktop.DBus.Properties", "PropertiesChanged",
+                                      None, "org.bluez.Device1", Gio.DBusSignalFlags.NONE, on_signal)
+        except Exception as exc:
+            log("监听 BlueZ 信号失败（退回 2 秒轮询）: %s" % str(exc)[:80])
+
+    def kick(self):
+        if not self.kick_pending:
+            self.kick_pending = True
+            GLib.timeout_add(100, self._kicked)
+
+    def _kicked(self):
+        self.kick_pending = False
+        self.maintenance()
+        return False
 
     def handle_ctl(self, data):
         """处理 ATVV 控制消息。独立成方法，便于离线回归测试。"""
@@ -604,93 +932,127 @@ class Daemon:
             self.player = None
 
     def capture_loop(self):
-        """学习要发送的按键：读取所有键盘设备，捕获下一个组合键。"""
-        MODS = {29, 97, 42, 54, 56, 100, 125, 126}
+        """录制线程：等 /api/learn_key 唤醒，每次录一个组合键。"""
         while True:
-            time.sleep(0.3)
-            if not self.key_learn.get("on"):
-                continue
-            if time.time() > self.key_learn.get("until", 0):
-                with self.lock:
-                    self.key_learn.update(on=False, result=None)
-                continue
-            devices = []
-            for path in evdev.list_devices():
-                try:
-                    dev = evdev.InputDevice(path)
-                except Exception:
-                    continue
-                name = (dev.name or "").lower()
-                caps_map = dev.capabilities()
-                caps = caps_map.get(evdev.ecodes.EV_KEY, [])
-                # 排除鼠标、触摸板、手柄等指针设备，只要键盘
-                is_pointer = bool(caps_map.get(evdev.ecodes.EV_REL) or caps_map.get(evdev.ecodes.EV_ABS))
-                if (not caps or is_pointer or "atvmic" in name or "chromecast" in name
-                        or "mouse" in name):
-                    dev.close()
-                    continue
-                devices.append(dev)
-            if not devices:
-                time.sleep(0.5)
-                continue
-            held = set()
-            finished = False
+            self.key_learn_evt.wait()
+            self.key_learn_evt.clear()
             try:
-                while not finished and self.key_learn.get("on"):
-                    r, _, _ = select.select(devices, [], [], 0.5)
-                    for dev in r:
-                        try:
-                            for ev in dev.read():
-                                if ev.type != evdev.ecodes.EV_KEY:
-                                    continue
-                                if ev.value == 1:
-                                    if ev.code >= 0x100:
-                                        # BTN_* 系列（鼠标键、手柄键）不是键盘按键
-                                        continue
-                                    if ev.code in MODS:
-                                        held.add(ev.code)
-                                        continue
-                                    names = [self.name_of(c) for c in sorted(held)]
-                                    names.append(self.name_of(ev.code))
-                                    combo = "+".join(names)
-                                    with self.lock:
-                                        self.key_learn.update(on=False, result=combo)
-                                    log("学习到要发送的按键: %s" % combo)
-                                    finished = True
-                                    break
-                                elif ev.value == 0:
-                                    held.discard(ev.code)
-                        except Exception:
-                            continue
-                        if finished:
-                            break
-            finally:
-                for dev in devices:
+                self.record_once()
+            except Exception as exc:
+                log("录制出错: %s" % str(exc)[:90])
+                with self.lock:
+                    if self.key_learn.get("on"):
+                        self.key_learn.update(on=False, result=None, error="录制出错")
+
+    def record_once(self, devices=None):
+        """从物理键盘录一个组合键，录到后写入 key_learn["code"] 对应的映射。
+
+        录制期间独占键盘（不独占带指针轴的设备），按下的键不会落到桌面上，
+        避免 alt+f4、super 之类的组合键在录制时真的生效。独占前等所有键都松开，
+        结束时等所有键松开再释放，桌面那边不会留下「按下未松开」的键。
+        """
+        if not self.key_learn.get("on"):
+            return None
+        if devices is None:
+            devices = keyboard_devices()
+        if not devices:
+            self.finish_record(None, "没有找到可用的键盘")
+            return None
+
+        def held(dev):
+            try:
+                return bool(dev.active_keys())
+            except Exception:
+                return False
+
+        grabbed = []
+        result = None
+        try:
+            wait_until = time.time() + 1.0
+            while time.time() < wait_until and any(held(d) for d, _ in devices):
+                time.sleep(0.05)
+            for dev, can_grab in devices:
+                if can_grab and not held(dev):
                     try:
-                        dev.close()
-                    except Exception:
-                        pass
+                        dev.grab()
+                        grabbed.append(dev)
+                    except OSError:
+                        pass    # 已被别的程序独占（例如闪电说），它的镜像设备里能读到同样的按键
+            live = [d for d, _ in devices]
+            tracker = ComboTracker()
+            while result is None and live:
+                with self.lock:
+                    on = self.key_learn.get("on")
+                    until = self.key_learn.get("until", 0)
+                if not on or time.time() > until:
+                    break
+                r, _, _ = select.select(live, [], [], 0.2)
+                for dev in r:
+                    try:
+                        events = list(dev.read())
+                    except OSError:
+                        live.remove(dev)
+                        continue
+                    for ev in events:
+                        if ev.type == evdev.ecodes.EV_KEY:
+                            result = tracker.feed(ev.code, ev.value)
+                            if result:
+                                break
+                    if result:
+                        break
+        finally:
+            for dev in grabbed:
+                try:
+                    dev.ungrab()
+                except Exception:
+                    pass
+            for dev, _ in devices:
+                try:
+                    dev.close()
+                except Exception:
+                    pass
+        if result:
+            self.finish_record(result, None)
+        else:
+            with self.lock:
+                cancelled = not self.key_learn.get("on")
+            self.finish_record(None, "已取消" if cancelled else "没有收到键盘按键")
+        return result
+
+    def finish_record(self, result, error):
+        with self.lock:
+            code = self.key_learn.get("code")
+            if result and code:
+                maps = dict(self.cfg.get("mappings") or {})
+                entry = dict(maps.get(str(code)) or {})
+                entry.update(action="key", value=result)
+                maps[str(code)] = entry
+                self.cfg["mappings"] = maps
+                save_config(self.cfg)
+            self.key_learn.update(on=False, result=result, error=error)
+        if result:
+            log("录制到要发送的按键: %s%s" % (result, "（写入键码 %s）" % code if code else ""))
+        elif error and error != "已取消":
+            log("录制结束: %s" % error)
 
     def name_of(self, code):
-        for name, value in KEY_NAMES.items():
-            if value == code and "+" not in name:
-                return name
-        return "key%d" % code
+        return PRIMARY_NAME.get(code, "key%d" % code)
 
     def ensure_injector(self):
         """建立用于注入按键的 uinput 设备（不依赖 ydotool）。"""
-        if self.injector is not None:
+        with self.injector_lock:
+            if self.injector is not None:
+                return self.injector
+            try:
+                codes = sorted(INJECTABLE | {int(self.cfg.get("inject_key", 97))})
+                self.injector = evdev.UInput({evdev.ecodes.EV_KEY: codes},
+                                             name="atvmic Inject",
+                                             vendor=0x18D1, product=0x9450, version=1)
+                log("注入设备已就绪（uinput，无需 ydotool）")
+            except Exception as exc:
+                self.injector = None
+                log("注入设备创建失败（请确认当前用户在 input 组且 /dev/uinput 可写）: %s" % str(exc)[:100])
             return self.injector
-        try:
-            codes = sorted(set(KEY_NAMES.values()) | {int(self.cfg.get("inject_key", 97))})
-            self.injector = evdev.UInput({evdev.ecodes.EV_KEY: codes},
-                                         name="atvmic Inject",
-                                         vendor=0x18D1, product=0x9450, version=1)
-            log("注入设备已就绪（uinput，无需 ydotool）")
-        except Exception as exc:
-            self.injector = None
-            log("注入设备创建失败（请确认当前用户在 input 组且 /dev/uinput 可写）: %s" % str(exc)[:100])
-        return self.injector
 
     def emit(self, codes, down):
         ui = self.ensure_injector()
@@ -715,17 +1077,28 @@ class Daemon:
         self.emit([int(self.cfg.get("inject_key", 97))], down)
 
     def send_combo(self, expr):
-        """发送组合键，例如 ctrl+v、Return。"""
+        """发送组合键，例如 ctrl+v、Return：依次按下、停 20 ms、倒序松开，每个键单独同步。
+
+        单个键时与旧实现的事件序列完全相同（按下+同步、20 ms、松开+同步）。
+        """
         codes = parse_combo(expr)
         if not codes:
             log("组合键无法解析: %r" % expr)
             return
-        self.emit(codes, True)
+        for code in codes:
+            self.emit([code], True)
         time.sleep(0.02)
-        self.emit(list(reversed(codes)), False)
+        for code in reversed(codes):
+            self.emit([code], False)
 
     # ---------------- 按键 ----------------
     def find_hid(self):
+        """找遥控器的键盘接口，返回候选列表。
+
+        闪电说这类工具会独占每个键盘并建一个同名镜像，所以同名设备可能有两个：
+        真实设备（phys 是蓝牙地址）排在前面，镜像排在后面，由 hid_loop 挑能独占的那个。
+        """
+        found = []
         for path in evdev.list_devices():
             try:
                 dev = evdev.InputDevice(path)
@@ -733,9 +1106,28 @@ class Daemon:
                 continue
             name = (dev.name or "").lower()
             if "chromecast" in name and "keyboard" in name:
-                return dev
-            dev.close()
-        return None
+                found.append(dev)
+            else:
+                dev.close()
+        found.sort(key=lambda d: 0 if d.phys else 1)
+        return found
+
+    def wait_input_change(self, timeout):
+        """等 /dev/input 出现新节点（遥控器唤醒回连），最多等 timeout 秒；只读目录列表。"""
+        try:
+            before = set(os.listdir("/dev/input"))
+        except OSError:
+            time.sleep(timeout)
+            return
+        end = time.time() + timeout
+        while time.time() < end:
+            time.sleep(0.1)
+            try:
+                if set(os.listdir("/dev/input")) - before:
+                    time.sleep(0.05)        # 给 udev 一点时间设好权限
+                    return
+            except OSError:
+                pass
 
     def make_passthrough(self, dev):
         try:
@@ -753,20 +1145,29 @@ class Daemon:
         dev = None
         while True:
             if dev is None:
-                dev = self.find_hid()
-                if dev is None:
-                    time.sleep(2)
+                cands = self.find_hid()
+                if not cands:
+                    self.wait_input_change(2.0)
                     continue
+                dev = cands[0]
                 self.ui = self.make_passthrough(dev)
                 grabbed = False
                 if self.ui is None:
                     log("透传虚拟键盘不可用，改为只监听、不独占（遥控器按键仍由系统处理）")
                 else:
-                    try:
-                        dev.grab()
-                        grabbed = True
-                    except Exception as exc:
-                        log("独占按键失败（将只监听不拦截）: %s" % str(exc)[:60])
+                    err = None
+                    for cand in cands:
+                        try:
+                            cand.grab()
+                            dev, grabbed = cand, True
+                            break
+                        except Exception as exc:
+                            err = exc
+                    if not grabbed:
+                        log("独占按键失败（将只监听不拦截）: %s" % str(err)[:60])
+                for cand in cands:
+                    if cand is not dev:
+                        cand.close()
                 with self.lock:
                     self.hid.update(device=dev.path, grabbed=grabbed)
                 log("按键设备 %s（%s）" % (dev.path, dev.name))
@@ -799,31 +1200,40 @@ class Daemon:
         name = label_for(code)
         with self.lock:
             self.hid["last_key"] = {"code": code, "name": name, "at": time.strftime("%H:%M:%S")}
-            if self.learn["on"]:
+            if self.learn["on"] and time.time() > self.learn.get("until", 0):
+                self.learn["on"] = False        # 界面关掉后学习不会一直挂着吞键
+            if self.learn["on"] and value == 1:
                 self.learn["on"] = False
                 spot = self.learn.get("hotspot")
-                if spot:
-                    spots = dict(self.cfg.get("hotspots") or {})
-                    spots[str(spot)] = code
-                    self.cfg["hotspots"] = spots
-                maps = dict(self.cfg.get("mappings") or {})
-                entry = dict(maps.get(str(code)) or {"action": "passthrough"})
-                entry["label"] = name
-                maps[str(code)] = entry
-                self.cfg["mappings"] = maps
-                save_config(self.cfg)
-                self.learn["result"] = {"code": code, "name": name, "hotspot": spot}
-                log("学习到按键 %s(%d)" % (name, code))
+                spots_now = dict(DEFAULT_HOTSPOTS)
+                spots_now.update(self.cfg.get("hotspots") or {})
+                other = next((s for s, c in spots_now.items()
+                              if spot and s != spot and str(c) == str(code)), None)
+                if other:
+                    # 一个实体键只对应一个键位；按到了别的键位上的键，多半是按错了
+                    self.learn["result"] = {"code": code, "name": name, "hotspot": spot,
+                                            "conflict": other}
+                    log("学习按键 %s(%d)：已绑定在键位 %s，未修改" % (name, code, other))
+                else:
+                    if spot:
+                        spots = dict(self.cfg.get("hotspots") or {})
+                        spots[str(spot)] = code
+                        self.cfg["hotspots"] = spots
+                    maps = dict(self.cfg.get("mappings") or {})
+                    entry = dict(maps.get(str(code)) or {"action": "passthrough"})
+                    entry["label"] = name
+                    maps[str(code)] = entry
+                    self.cfg["mappings"] = maps
+                    save_config(self.cfg)
+                    self.learn["result"] = {"code": code, "name": name, "hotspot": spot}
+                    log("学习到按键 %s(%d)" % (name, code))
                 if self.ui:
                     try:
                         self.ui.write(evdev.ecodes.EV_KEY, code, value); self.ui.syn()
                     except Exception: pass
                 return
-        m = self.mapping(code)
-        action = m.get("action", "passthrough")
-        # 参数为空的「快捷键/命令/启动程序」没有可执行内容，退回透传，避免把键吞掉
-        if action in ("key", "command", "app") and not str(m.get("value") or "").strip():
-            action = "passthrough"
+        m = self.effective(code)
+        action = m["action"]
         toggle = self.cfg.get("voice_mode", "toggle") == "toggle"
 
         if action == "trigger":
@@ -888,10 +1298,14 @@ class Daemon:
 
     def run(self):
         self.ensure_pipewire()
+        # 启动时就建好注入设备：闪电说、合成器要几十毫秒才接管新设备，
+        # 等到第一次按键才建，那一下转发出去的键可能落空
+        self.ensure_injector()
         threading.Thread(target=self.writer_loop, daemon=True).start()
         threading.Thread(target=self.capture_loop, daemon=True).start()
         threading.Thread(target=self.hid_loop, daemon=True).start()
         threading.Thread(target=self.http_loop, daemon=True).start()
+        self.watch_bluez()
         GLib.timeout_add(2000, self.maintenance)
         log("atvmic 启动")
         GLib.MainLoop().run()
@@ -962,18 +1376,20 @@ class Daemon:
                     self._send(200, {"ok": True, "config": daemon.cfg})
                 elif self.path == "/api/mapping":
                     code = str(body.get("code", "")).strip()
-                    action = body.get("action", "passthrough")
-                    value = body.get("value", "")
+                    if not code.isdigit():
+                        self._send(400, {"error": "缺少键码"}); return
+                    entry, err = check_mapping(body.get("action", "passthrough"), body.get("value", ""))
+                    if err:
+                        # 拒绝保存：原来的映射保持不变，按键不会因为半填的参数失效
+                        self._send(400, {"error": err}); return
                     maps = dict(daemon.cfg.get("mappings") or {})
-                    if not code:
-                        self._send(400, {"error": "missing code"}); return
-                    if action == "passthrough":
-                        maps[code] = {"action": "passthrough"}
-                    else:
-                        maps[code] = {"action": action, "value": value}
+                    label = (maps.get(code) or {}).get("label")
+                    if label:
+                        entry["label"] = label
+                    maps[code] = entry
                     daemon.cfg["mappings"] = maps
                     save_config(daemon.cfg)
-                    self._send(200, {"ok": True})
+                    self._send(200, {"ok": True, "mapping": entry})
                 elif self.path == "/api/reset":
                     fresh = default_config()
                     fresh["address"] = daemon.cfg.get("address", fresh["address"])
@@ -998,10 +1414,22 @@ class Daemon:
                     save_config(daemon.cfg)
                     self._send(200, {"ok": True})
                 elif self.path == "/api/learn_key":
+                    code = str(body.get("code", "") or "").strip()
+                    if code and not code.isdigit():
+                        self._send(400, {"error": "键码无效"}); return
                     with daemon.lock:
-                        daemon.key_learn.update(on=True, result=None, until=time.time() + 20)
+                        daemon.key_learn.update(on=True, result=None, error=None,
+                                                code=code or None, until=time.time() + 10)
+                    daemon.key_learn_evt.set()
+                    self._send(200, {"ok": True})
+                elif self.path == "/api/learn_key/cancel":
+                    with daemon.lock:
+                        if daemon.key_learn.get("on"):
+                            daemon.key_learn.update(on=False, error="已取消")
                     self._send(200, {"ok": True})
                 elif self.path == "/api/learn":
+                    if str(body.get("hotspot") or "") in CHANNEL_HOTSPOTS:
+                        self._send(400, {"error": "语音键走语音通道，不需要学习键码"}); return
                     with daemon.lock:
                         daemon.learn.update(on=True, result=None, until=time.time() + 25,
                                             hotspot=body.get("hotspot"))
