@@ -318,7 +318,9 @@ SIDE = {"volup": (212, 294), "voldown": (299, 368)}
 
 def find_image():
     here = os.path.dirname(os.path.abspath(__file__))
-    for cand in (os.path.join(here, IMG_NAME), os.path.join("/usr/local/lib/atvmic", IMG_NAME)):
+    for cand in (os.path.join(here, IMG_NAME),
+                 "/usr/local/lib/atvmic/" + IMG_NAME,
+                 "/usr/lib/atvmic/" + IMG_NAME):
         if os.path.exists(cand):
             return cand
     return None

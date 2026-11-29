@@ -1,0 +1,14 @@
+[Unit]
+Description=atvmic - Chromecast 遥控器语音输入桥
+Documentation=https://github.com/lynch5mo/chromecast-remote-linux
+After=pipewire.service bluetooth.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/atvmicd
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

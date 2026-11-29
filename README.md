@@ -57,11 +57,29 @@ sudo sh -c 'grep -H "^LE:" /sys/kernel/debug/bluetooth/hci*/features'
 
 ## 安装
 
+### 发行包（推荐）
+
 ```bash
-git clone https://github.com/<you>/<repo>.git
-cd <repo>/atvmic
+# Ubuntu / Debian
+sudo apt install ./atvmic_1.0.0_all.deb
+
+# Arch Linux / Omarchy
+sudo pacman -U atvmic-1.0.0-1-any.pkg.tar.zst
+
+systemctl --user enable --now atvmic
+```
+
+安装包从 [Releases](https://github.com/lynch5mo/chromecast-remote-linux/releases) 下载。也可以自己构建：`packaging/deb/build.sh` 或 `packaging/arch/build.sh`。
+
+### 从源码
+
+```bash
+git clone https://github.com/lynch5mo/chromecast-remote-linux.git
+cd chromecast-remote-linux/atvmic
 sudo ./install.sh
 ```
+
+`install.sh` 装到 `/usr/local`，发行包装到 `/usr`。两者不要混用，切换前先按排障手册的卸载一节清理。
 
 安装脚本会做四件事：把程序装到 `/usr/local/{bin,lib}`、写默认配置到 `~/.config/atvmic/config.json`、注册 systemd 用户服务、在应用列表里创建「遥控器语音输入」入口。
 
