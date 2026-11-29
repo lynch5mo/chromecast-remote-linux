@@ -64,7 +64,7 @@ curl -s http://127.0.0.1:8760/api/status | python3 -m json.tool | head -30
 先确认是不是带宽问题：
 
 ```bash
-sudo cat /sys/kernel/debug/bluetooth/hci0/features | sed -n 2p
+sudo sh -c 'grep -H "^LE:" /sys/kernel/debug/bluetooth/hci*/features'
 ```
 
 第二位字节首字节若为 `01`，说明没有 DLE，基本可以判定带宽不够，换 USB 适配器（参见 README）。

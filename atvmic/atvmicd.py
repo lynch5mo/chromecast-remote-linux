@@ -28,7 +28,10 @@ CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 def _build_key_names():
     """从 evdev 反查按键名 → 键码，避免手写表出现错位。"""
     names = {}
+    k_max = int(getattr(evdev.ecodes, "KEY_MAX", 767))
     for code, aliases in evdev.ecodes.KEY.items():
+        if not isinstance(code, int) or not (0 < code < k_max):
+            continue
         items = aliases if isinstance(aliases, (list, tuple)) else [aliases]
         for alias in items:
             if not isinstance(alias, str):

@@ -40,7 +40,7 @@ install -m 755 "$SRC/atvmicd.py" /usr/local/bin/atvmicd
 install -m 755 "$SRC/atvmic-ui" /usr/local/bin/atvmic-ui
 
 echo "== 配置目录"
-install -d -m 755 -o "$USER_NAME" -g "$USER_NAME" "$USER_HOME/.config/atvmic"
+su - "$USER_NAME" -c 'mkdir -p "$HOME/.config/atvmic" "$HOME/.config/systemd/user" "$HOME/.local/share/applications"' >/dev/null
 if [ ! -f "$USER_HOME/.config/atvmic/config.json" ]; then
   install -m 644 -o "$USER_NAME" -g "$USER_NAME" "$SRC/config.example.json" \
     "$USER_HOME/.config/atvmic/config.json"
@@ -77,7 +77,6 @@ udevadm control --reload-rules >/dev/null 2>&1 || true
 udevadm trigger --subsystem-match=misc >/dev/null 2>&1 || true
 
 echo "== 桌面入口"
-install -d -m 755 -o "$USER_NAME" -g "$USER_NAME" "$USER_HOME/.local/share/applications"
 rm -f "$USER_HOME/.local/share/applications/atvmic.desktop"
 cat > "$USER_HOME/.local/share/applications/atvmic-console.desktop" <<DESK
 [Desktop Entry]
